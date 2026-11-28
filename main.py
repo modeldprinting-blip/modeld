@@ -3,6 +3,7 @@ import re
 import ssl
 import json
 import uuid
+import base64
 import time
 import shutil
 from collections import defaultdict, deque
@@ -99,6 +100,29 @@ def http_download_bytes(url: str, timeout: int = 90) -> bytes:
     )
     with no_proxy_opener.open(req, timeout=timeout) as resp:
         return resp.read()
+
+def http_upload_file(url: str, headers: dict, filename: str, content: bytes, content_type: str, timeout: int = 60) -> dict:
+    boundary = "----modeld" + uuid.uuid4().hex
+    body = (
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n"
+        f"Content-Type: {content_type}\r\n\r\n"
+    ).encode() + content + f"\r\n--{boundary}--\r\n".encode()
+    req = urllib.request.Request(
+        clean_url(url),
+        data=body,
+        headers={
+            "User-Agent": BROWSER_USER_AGENT,
+            "Accept": "application/json",
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+            **headers
+        },
+        method="POST"
+    )
+    try:
+        with no_proxy_opener.open(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"HTTP {e.code}: {e.read().decode('utf-8', errors='ignore')}")
 
 MATERIAL_PRICES_MKD_PER_G = {
     "PLA": 1.5,
@@ -256,7 +280,7 @@ async def call_groq(history: list[dict]) -> str:
 
     raise RuntimeError(last_error)
 
-async def generate_with_tripo(prompt: str, output_stl_path: str, target_height_mm: float):
+async def generate_with_tripo(prompt: str, output_stl_path: str, target_height_mm: float, payload: dict | None = None):
     clean_prompt = str(prompt).strip()[:300]
     headers = {
         "Content-Type": "application/json",
@@ -266,7 +290,7 @@ async def generate_with_tripo(prompt: str, output_stl_path: str, target_height_m
         http_json_request,
         "https://api.tripo3d.ai/v2/openapi/task",
         headers,
-        {"type": "text_to_model", "prompt": clean_prompt},
+        payload or {"type": "text_to_model", "prompt": clean_prompt},
         30
     )
     if res_data.get("code") != 0:
@@ -339,6 +363,177 @@ def run_cad_script(cad_script: str):
         if isinstance(val, (trimesh.Trimesh, trimesh.Scene)):
             return val
     raise RuntimeError("CAD скриптата не врати 3D објект.")
+
+def extract_support_segments(gcode_path: str, max_segments: int = 6000):
+    """Ги вади потпорите (support) од G-code на слајсерот како линии [x1,y1,z1,x2,y2,z2] во координати на моделот (центар 0,0)."""
+    segs = []
+    cur_type = ""
+    x = y = z = 0.0
+    e = 0.0
+    rel = False
+    with open(gcode_path, "r", errors="ignore") as f:
+        for line in f:
+            if line.startswith(";TYPE:"):
+                cur_type = line[6:].strip()
+                continue
+            if line.startswith("M83"):
+                rel = True
+                continue
+            if line.startswith("M82"):
+                rel = False
+                continue
+            if line.startswith("G92") and "E" in line:
+                e = 0.0
+                continue
+            if not (line.startswith("G1") or line.startswith("G0")):
+                continue
+            nx = ny = nz = ne = None
+            for p in line.split(";")[0].split()[1:]:
+                try:
+                    v = float(p[1:])
+                except ValueError:
+                    continue
+                c = p[0]
+                if c == "X": nx = v
+                elif c == "Y": ny = v
+                elif c == "Z": nz = v
+                elif c == "E": ne = v
+            extruding = ne is not None and ((ne > 0) if rel else (ne > e))
+            if nz is not None:
+                z = nz
+            if nx is not None or ny is not None:
+                px, py = x, y
+                x = nx if nx is not None else x
+                y = ny if ny is not None else y
+                if extruding and cur_type.startswith("Support"):
+                    segs.append([px - 150.0, py - 150.0, z, x - 150.0, y - 150.0, z])
+            if ne is not None and not rel:
+                e = ne
+    if len(segs) > max_segments:
+        step = len(segs) // max_segments + 1
+        segs = segs[::step]
+    return [[round(v, 1) for v in sg] for sg in segs]
+
+async def finalize_and_slice(final_mesh, model_id: str, ai_data: dict, tripo_debug_note: str = ""):
+    """Поправка, слајсер, потпори и цена. Го користат и текст и слика/скица."""
+    verified_stl_path = os.path.join(MODELS_DIR, f"{model_id}_verified.stl")
+    gcode_path = os.path.join(MODELS_DIR, f"{model_id}.gcode")
+    if isinstance(final_mesh, trimesh.Scene):
+        final_mesh = trimesh.util.concatenate(tuple(final_mesh.geometry.values()))
+
+    if len(final_mesh.vertices) == 0 or max(final_mesh.extents) <= 0.1:
+        final_mesh = trimesh.creation.box(extents=[50.0, 50.0, 20.0])
+
+    try:
+        trimesh.repair.fill_holes(final_mesh)
+        trimesh.repair.fix_normals(final_mesh)
+    except Exception as repair_err:
+        print("MESH REPAIR WARNING:", str(repair_err))
+
+    # центар на bounding box (исто како слајсерот со --center), за да се поклопат потпорите со моделот
+    final_mesh.apply_translation([
+        -(final_mesh.bounds[0][0] + final_mesh.bounds[1][0]) / 2.0,
+        -(final_mesh.bounds[0][1] + final_mesh.bounds[1][1]) / 2.0,
+        -final_mesh.bounds[0][2]
+    ])
+    final_mesh.export(verified_stl_path)
+
+    slicer_cmd = [
+        "prusa-slicer",
+        "--export-gcode",
+        "--center", "150,150",
+        "--bed-shape", "0x0,300x0,300x300,0x300",
+        "--max-print-height", "300",
+        "--support-material",
+        "--support-material-auto",
+        "--layer-height", "0.2",
+        "--fill-density", "20%",
+        "-o", gcode_path,
+        verified_stl_path
+    ]
+    if not os.environ.get("DISPLAY") and shutil.which("xvfb-run"):
+        slicer_cmd = ["xvfb-run", "-a"] + slicer_cmd
+
+    grams_used = 0.0
+    print_time_str = ""
+    slicer_ok = False
+    try:
+        proc = await asyncio.to_thread(
+            lambda: subprocess.run(slicer_cmd, capture_output=True, text=True, timeout=180)
+        )
+        if proc.returncode != 0:
+            print("SLICER STDERR:", (proc.stderr or proc.stdout)[-600:])
+        elif os.path.exists(gcode_path):
+            # статистиката е пред големиот config блок на крајот, затоа читаме ~400KB, не 100 линии
+            size = os.path.getsize(gcode_path)
+            with open(gcode_path, "rb") as f:
+                f.seek(max(0, size - 400000))
+                tail = f.read().decode("latin1")
+            g = re.findall(r"filament used \[g\]\s*=\s*([\d.]+)", tail)
+            t = re.search(r"estimated printing time \(normal mode\)\s*=\s*([^\r\n]+)", tail)
+            if g:
+                grams_used = float(g[-1])
+            if t:
+                print_time_str = t.group(1).strip()
+            slicer_ok = grams_used > 0
+    except Exception as slice_err:
+        print("SLICER ERROR:", slice_err)
+
+    support_segments = []
+    if slicer_ok:
+        try:
+            support_segments = await asyncio.to_thread(extract_support_segments, gcode_path)
+        except Exception as sup_err:
+            print("SUPPORT PARSE ERROR:", sup_err)
+
+    if grams_used <= 0.1:
+        vol_cm3 = abs(float(final_mesh.volume)) / 1000.0
+        grams_used = max(round(vol_cm3 * 1.24 * 0.45, 1), 1.5)
+
+    if not print_time_str:
+        est_mins = max(int(grams_used * 3.5), 12)
+        hrs, mins = divmod(est_mins, 60)
+        print_time_str = f"{hrs}h {mins}m" if hrs > 0 else f"{mins}m"
+
+    rec_mat = ai_data.get("recommended_material", "PLA")
+    material_cost = max(round(grams_used * MATERIAL_PRICES_MKD_PER_G.get(rec_mat, 1.5), 0), 10)
+    selling_price = max(round(material_cost * 3, 0), 150)
+
+    default_slicer = {
+        "layer_height": "0.20 mm",
+        "infill": "20% (Gyroid)",
+        "walls": "3 периметри (1.2 mm)",
+        "supports": "Auto (Touching buildplate)",
+        "nozzle_temp": "210°C (PLA) / 240°C (PETG)",
+        "bed_temp": "60°C (PLA) / 80°C (PETG)",
+        "print_speed": "50 mm/s",
+        "adhesion": "Brim 5 mm"
+    }
+    slicer_settings = ai_data.get("slicer_settings") or default_slicer
+
+    base_msg = ai_data.get("message", "Моделот е подготвен за 3D печатење!")
+    if not final_mesh.is_watertight:
+        base_msg += " ⚠ Мрежата не е целосно затворена, потребен е преглед од оператор пред печатење."
+    return {
+        "status": "ready",
+        "model_id": model_id,
+        "stl_url": f"/models/{model_id}_verified.stl",
+        "gcode_url": f"/models/{model_id}.gcode" if slicer_ok else None,
+        "supports": support_segments,
+        "message": base_msg + tripo_debug_note,
+        "recommended_material": rec_mat,
+        "material_reason": ai_data.get("material_reason", "Оптимален материјал според намената и оптоварувањето."),
+        "slicer_settings": slicer_settings,
+        "stats": {
+            "grams": round(grams_used, 1),
+            "print_time": print_time_str,
+            "material_cost_mkd": material_cost,
+            "selling_price_mkd": selling_price,
+            "is_watertight": bool(final_mesh.is_watertight),
+            "slicer_ok": slicer_ok,
+            "dimensions_mm": [round(x, 1) for x in final_mesh.extents]
+        }
+    }
 
 @app.post("/api/generate")
 async def generate_3d(req: ChatRequest, request: Request):
@@ -415,118 +610,71 @@ async def generate_3d(req: ChatRequest, request: Request):
                 else:
                     final_mesh = trimesh.creation.box(extents=[h, h * 0.6, max(h * 0.3, 10.0)])
 
-        if isinstance(final_mesh, trimesh.Scene):
-            final_mesh = trimesh.util.concatenate(tuple(final_mesh.geometry.values()))
-
-        if len(final_mesh.vertices) == 0 or max(final_mesh.extents) <= 0.1:
-            final_mesh = trimesh.creation.box(extents=[50.0, 50.0, 20.0])
-
-        try:
-            trimesh.repair.fill_holes(final_mesh)
-            trimesh.repair.fix_normals(final_mesh)
-        except Exception as repair_err:
-            print("MESH REPAIR WARNING:", str(repair_err))
-
-        final_mesh.apply_translation([
-            -final_mesh.centroid[0],
-            -final_mesh.centroid[1],
-            -final_mesh.bounds[0][2]
-        ])
-        final_mesh.export(verified_stl_path)
-
-        slicer_cmd = [
-            "prusa-slicer",
-            "--export-gcode",
-            "--center", "150,150",
-            "--bed-shape", "0x0,300x0,300x300,0x300",
-            "--max-print-height", "300",
-            "--support-material",
-            "--support-material-auto",
-            "--layer-height", "0.2",
-            "--fill-density", "20%",
-            "-o", gcode_path,
-            verified_stl_path
-        ]
-        if not os.environ.get("DISPLAY") and shutil.which("xvfb-run"):
-            slicer_cmd = ["xvfb-run", "-a"] + slicer_cmd
-
-        grams_used = 0.0
-        print_time_str = ""
-        slicer_ok = False
-        try:
-            proc = await asyncio.to_thread(
-                lambda: subprocess.run(slicer_cmd, capture_output=True, text=True, timeout=180)
-            )
-            if proc.returncode != 0:
-                print("SLICER STDERR:", (proc.stderr or proc.stdout)[-600:])
-            elif os.path.exists(gcode_path):
-                # статистиката е пред големиот config блок на крајот, затоа читаме ~400KB, не 100 линии
-                size = os.path.getsize(gcode_path)
-                with open(gcode_path, "rb") as f:
-                    f.seek(max(0, size - 400000))
-                    tail = f.read().decode("latin1")
-                g = re.findall(r"filament used \[g\]\s*=\s*([\d.]+)", tail)
-                t = re.search(r"estimated printing time \(normal mode\)\s*=\s*([^\r\n]+)", tail)
-                if g:
-                    grams_used = float(g[-1])
-                if t:
-                    print_time_str = t.group(1).strip()
-                slicer_ok = grams_used > 0
-        except Exception as slice_err:
-            print("SLICER ERROR:", slice_err)
-
-        if grams_used <= 0.1:
-            vol_cm3 = abs(float(final_mesh.volume)) / 1000.0
-            grams_used = max(round(vol_cm3 * 1.24 * 0.45, 1), 1.5)
-
-        if not print_time_str:
-            est_mins = max(int(grams_used * 3.5), 12)
-            hrs, mins = divmod(est_mins, 60)
-            print_time_str = f"{hrs}h {mins}m" if hrs > 0 else f"{mins}m"
-
-        rec_mat = ai_data.get("recommended_material", "PLA")
-        material_cost = max(round(grams_used * MATERIAL_PRICES_MKD_PER_G.get(rec_mat, 1.5), 0), 10)
-        selling_price = max(round(material_cost * 3, 0), 150)
-
-        default_slicer = {
-            "layer_height": "0.20 mm",
-            "infill": "20% (Gyroid)",
-            "walls": "3 периметри (1.2 mm)",
-            "supports": "Auto (Touching buildplate)",
-            "nozzle_temp": "210°C (PLA) / 240°C (PETG)",
-            "bed_temp": "60°C (PLA) / 80°C (PETG)",
-            "print_speed": "50 mm/s",
-            "adhesion": "Brim 5 mm"
-        }
-        slicer_settings = ai_data.get("slicer_settings") or default_slicer
-
-        base_msg = ai_data.get("message", "Моделот е подготвен за 3D печатење!")
-        if not final_mesh.is_watertight:
-            base_msg += " ⚠ Мрежата не е целосно затворена, потребен е преглед од оператор пред печатење."
-        return {
-            "status": "ready",
-            "model_id": model_id,
-            "stl_url": f"/models/{model_id}_verified.stl",
-            "message": base_msg + tripo_debug_note,
-            "recommended_material": rec_mat,
-            "material_reason": ai_data.get("material_reason", "Оптимален материјал според намената и оптоварувањето."),
-            "slicer_settings": slicer_settings,
-            "stats": {
-                "grams": round(grams_used, 1),
-                "print_time": print_time_str,
-                "material_cost_mkd": material_cost,
-                "selling_price_mkd": selling_price,
-                "is_watertight": bool(final_mesh.is_watertight),
-                "slicer_ok": slicer_ok,
-                "dimensions_mm": [round(x, 1) for x in final_mesh.extents]
-            }
-        }
+        return await finalize_and_slice(final_mesh, model_id, ai_data, tripo_debug_note)
     except Exception as e:
         print("3D/SLICER ERROR:", traceback.format_exc())
         return {
             "status": "needs_info",
             "message": f"Техничка грешка при 3D генерација: {str(e)}"
         }
+
+class ImageRequest(BaseModel):
+    image: str                      # data URL (data:image/png;base64,...) или чист base64
+    target_height_mm: float = 80.0
+    material: str = "PLA"
+
+@app.post("/api/generate-image")
+async def generate_from_image(req: ImageRequest, request: Request):
+    ip = (request.headers.get("x-forwarded-for") or (request.client.host if request.client else "x")).split(",")[0].strip()
+    if not rate_ok(ip, limit=10):
+        return {"status": "needs_info", "message": "Премногу барања од оваа адреса. Пробај повторно подоцна."}
+    if not TRIPO_API_KEY:
+        return {"status": "needs_info", "message": "Грешка: Нема поставено TRIPO_API_KEY на серверот."}
+    try:
+        raw = req.image.split(",", 1)[1] if req.image.startswith("data:") else req.image
+        img = base64.b64decode(raw)
+    except Exception:
+        return {"status": "needs_info", "message": "Сликата не може да се прочита."}
+    if len(img) > 6 * 1024 * 1024:
+        return {"status": "needs_info", "message": "Сликата е преголема (макс. 6 MB)."}
+    if img[:8] == b"\x89PNG\r\n\x1a\n":
+        ftype, ctype = "png", "image/png"
+    elif img[:3] == b"\xff\xd8\xff":
+        ftype, ctype = "jpg", "image/jpeg"
+    elif img[:4] == b"RIFF" and img[8:12] == b"WEBP":
+        ftype, ctype = "webp", "image/webp"
+    else:
+        return {"status": "needs_info", "message": "Поддржани се само PNG, JPG и WEBP слики."}
+
+    material = req.material if req.material in MATERIAL_PRICES_MKD_PER_G else "PLA"
+    height = min(max(float(req.target_height_mm or 80.0), 15.0), 220.0)
+    model_id = str(uuid.uuid4())[:8]
+    os.makedirs(MODELS_DIR, exist_ok=True)
+    verified_stl_path = os.path.join(MODELS_DIR, f"{model_id}_verified.stl")
+    try:
+        auth = {"Authorization": f"Bearer {TRIPO_API_KEY}"}
+        up = await asyncio.to_thread(
+            http_upload_file, "https://api.tripo3d.ai/v2/openapi/upload", auth, f"image.{ftype}", img, ctype, 60
+        )
+        data = up.get("data") or {}
+        token = data.get("image_token") or data.get("file_token")
+        if up.get("code") != 0 or not token:
+            raise RuntimeError(f"Upload одбиен: {str(up)[:200]}")
+        payload = {"type": "image_to_model", "file": {"type": ftype, "file_token": token}}
+        final_mesh = await generate_with_tripo("", verified_stl_path, height, payload=payload)
+    except Exception as e:
+        print("IMAGE TO 3D ERROR:", traceback.format_exc())
+        return {"status": "needs_info", "message": f"Грешка при генерирање од слика: {str(e)}"}
+    try:
+        ai_data = {
+            "recommended_material": material,
+            "material_reason": "Избрана од корисникот.",
+            "message": "3D моделот е направен од твојата слика, поправен и пресметан во слајсер.",
+        }
+        return await finalize_and_slice(final_mesh, model_id, ai_data, "")
+    except Exception as e:
+        print("3D/SLICER ERROR:", traceback.format_exc())
+        return {"status": "needs_info", "message": f"Техничка грешка при 3D генерација: {str(e)}"}
 
 @app.post("/api/order")
 async def create_order(order: OrderRequest):
