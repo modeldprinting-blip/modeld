@@ -3,6 +3,9 @@ import re
 import ssl
 import json
 import uuid
+import time
+import shutil
+from collections import defaultdict, deque
 import math
 import asyncio
 import subprocess
@@ -12,7 +15,7 @@ import urllib.error
 import trimesh
 import numpy as np
 from groq import AsyncGroq
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -26,8 +29,23 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-os.makedirs("generated_models", exist_ok=True)
-app.mount("/models", StaticFiles(directory="generated_models"), name="models")
+# На Railway: додај Volume (на пр. /data) и постави променлива DATA_DIR=/data, инаку нарачките и моделите се бришат при секој deploy
+DATA_DIR = os.environ.get("DATA_DIR", ".")
+MODELS_DIR = os.path.join(DATA_DIR, "generated_models")
+os.makedirs(MODELS_DIR, exist_ok=True)
+app.mount("/models", StaticFiles(directory=MODELS_DIR), name="models")
+ADMIN_TOKEN = (os.environ.get("ADMIN_TOKEN") or "").strip()
+
+_hits = defaultdict(deque)
+def rate_ok(ip: str, limit: int = 30, window: int = 3600) -> bool:
+    now = time.time()
+    q = _hits[ip]
+    while q and now - q[0] > window:
+        q.popleft()
+    if len(q) >= limit:
+        return False
+    q.append(now)
+    return True
 
 GROQ_API_KEY = (os.environ.get("GROQ_API_KEY") or "").strip()
 TRIPO_API_KEY = (os.environ.get("TRIPO_API_KEY") or "").strip()
@@ -165,7 +183,9 @@ def health_check():
     }
 
 @app.get("/test-tripo")
-async def test_tripo_connection():
+async def test_tripo_connection(token: str = ""):
+    if not ADMIN_TOKEN or token != ADMIN_TOKEN:
+        return {"ok": False, "error": "Забранет пристап (постави ADMIN_TOKEN и повикај /test-tripo?token=...)."}
     if not TRIPO_API_KEY:
         return {"ok": False, "error": "TRIPO_API_KEY не е поставен во Railway Variables!"}
     headers = {
@@ -244,7 +264,7 @@ async def generate_with_tripo(prompt: str, output_stl_path: str, target_height_m
     }
     res_data = await asyncio.to_thread(
         http_json_request,
-        "[https://api.tripo3d.ai/v2/openapi/task](https://api.tripo3d.ai/v2/openapi/task)",
+        "https://api.tripo3d.ai/v2/openapi/task",
         headers,
         {"type": "text_to_model", "prompt": clean_prompt},
         30
@@ -254,11 +274,11 @@ async def generate_with_tripo(prompt: str, output_stl_path: str, target_height_m
     task_id = res_data["data"]["task_id"]
 
     model_url = None
-    for _ in range(60):
+    for _ in range(100):
         await asyncio.sleep(2)
         status_res = await asyncio.to_thread(
             http_json_request,
-            f"[https://api.tripo3d.ai/v2/openapi/task/](https://api.tripo3d.ai/v2/openapi/task/){task_id}",
+            f"https://api.tripo3d.ai/v2/openapi/task/{task_id}",
             headers,
             None,
             25
@@ -293,14 +313,20 @@ async def generate_with_tripo(prompt: str, output_stl_path: str, target_height_m
     loaded.apply_scale(scale_factor)
 
     max_xy = max(loaded.extents[0], loaded.extents[1])
-    if max_xy > 230.0:
-        loaded.apply_scale(230.0 / max_xy)
+    if max_xy > 285.0:
+        loaded.apply_scale(285.0 / max_xy)
 
     return loaded
 
+_B = __builtins__ if isinstance(__builtins__, dict) else vars(__builtins__)
+SAFE_BUILTINS = {n: _B[n] for n in ["abs", "min", "max", "sum", "len", "range", "float", "int", "round", "list", "tuple", "enumerate", "zip", "pow"]}
+FORBIDDEN = re.compile(r"__|import|open\s*\(|eval|exec|compile|getattr|setattr|globals|locals|\bos\b|\bsys\b|subprocess|environ|input\s*\(", re.I)
+
 def run_cad_script(cad_script: str):
+    if len(cad_script) > 4000 or FORBIDDEN.search(cad_script):
+        raise RuntimeError("CAD скриптата содржи забранети команди.")
     exec_globals = {
-        "__builtins__": __builtins__,
+        "__builtins__": SAFE_BUILTINS,
         "trimesh": trimesh,
         "np": np,
         "numpy": np,
@@ -315,7 +341,10 @@ def run_cad_script(cad_script: str):
     raise RuntimeError("CAD скриптата не врати 3D објект.")
 
 @app.post("/api/generate")
-async def generate_3d(req: ChatRequest):
+async def generate_3d(req: ChatRequest, request: Request):
+    ip = (request.headers.get("x-forwarded-for") or (request.client.host if request.client else "x")).split(",")[0].strip()
+    if not rate_ok(ip):
+        return {"status": "needs_info", "message": "Премногу барања од оваа адреса. Пробај повторно подоцна."}
     if not groq_client:
         return {"status": "needs_info", "message": "Грешка: Нема поставено GROQ_API_KEY на серверот."}
 
@@ -335,9 +364,9 @@ async def generate_3d(req: ChatRequest):
         return ai_data
 
     model_id = str(uuid.uuid4())[:8]
-    os.makedirs("generated_models", exist_ok=True)
-    verified_stl_path = f"generated_models/{model_id}_verified.stl"
-    gcode_path = f"generated_models/{model_id}.gcode"
+    os.makedirs(MODELS_DIR, exist_ok=True)
+    verified_stl_path = os.path.join(MODELS_DIR, f"{model_id}_verified.stl")
+    gcode_path = os.path.join(MODELS_DIR, f"{model_id}.gcode")
 
     try:
         final_mesh = None
@@ -408,7 +437,9 @@ async def generate_3d(req: ChatRequest):
         slicer_cmd = [
             "prusa-slicer",
             "--export-gcode",
-            "--center", "100,100",
+            "--center", "150,150",
+            "--bed-shape", "0x0,300x0,300x300,0x300",
+            "--max-print-height", "300",
             "--support-material",
             "--support-material-auto",
             "--layer-height", "0.2",
@@ -416,20 +447,33 @@ async def generate_3d(req: ChatRequest):
             "-o", gcode_path,
             verified_stl_path
         ]
-        proc = subprocess.run(slicer_cmd, capture_output=True, text=True)
+        if not os.environ.get("DISPLAY") and shutil.which("xvfb-run"):
+            slicer_cmd = ["xvfb-run", "-a"] + slicer_cmd
 
         grams_used = 0.0
         print_time_str = ""
-        if proc.returncode == 0 and os.path.exists(gcode_path):
-            with open(gcode_path, "r") as f:
-                for line in f.readlines()[-100:]:
-                    if "filament used [g]" in line:
-                        try:
-                            grams_used = float(line.split("=")[1].strip())
-                        except Exception:
-                            pass
-                    if "estimated printing time (normal mode)" in line:
-                        print_time_str = line.split("=")[1].strip()
+        slicer_ok = False
+        try:
+            proc = await asyncio.to_thread(
+                lambda: subprocess.run(slicer_cmd, capture_output=True, text=True, timeout=180)
+            )
+            if proc.returncode != 0:
+                print("SLICER STDERR:", (proc.stderr or proc.stdout)[-600:])
+            elif os.path.exists(gcode_path):
+                # статистиката е пред големиот config блок на крајот, затоа читаме ~400KB, не 100 линии
+                size = os.path.getsize(gcode_path)
+                with open(gcode_path, "rb") as f:
+                    f.seek(max(0, size - 400000))
+                    tail = f.read().decode("latin1")
+                g = re.findall(r"filament used \[g\]\s*=\s*([\d.]+)", tail)
+                t = re.search(r"estimated printing time \(normal mode\)\s*=\s*([^\r\n]+)", tail)
+                if g:
+                    grams_used = float(g[-1])
+                if t:
+                    print_time_str = t.group(1).strip()
+                slicer_ok = grams_used > 0
+        except Exception as slice_err:
+            print("SLICER ERROR:", slice_err)
 
         if grams_used <= 0.1:
             vol_cm3 = abs(float(final_mesh.volume)) / 1000.0
@@ -457,6 +501,8 @@ async def generate_3d(req: ChatRequest):
         slicer_settings = ai_data.get("slicer_settings") or default_slicer
 
         base_msg = ai_data.get("message", "Моделот е подготвен за 3D печатење!")
+        if not final_mesh.is_watertight:
+            base_msg += " ⚠ Мрежата не е целосно затворена, потребен е преглед од оператор пред печатење."
         return {
             "status": "ready",
             "model_id": model_id,
@@ -471,6 +517,7 @@ async def generate_3d(req: ChatRequest):
                 "material_cost_mkd": material_cost,
                 "selling_price_mkd": selling_price,
                 "is_watertight": bool(final_mesh.is_watertight),
+                "slicer_ok": slicer_ok,
                 "dimensions_mm": [round(x, 1) for x in final_mesh.extents]
             }
         }
@@ -484,7 +531,7 @@ async def generate_3d(req: ChatRequest):
 @app.post("/api/order")
 async def create_order(order: OrderRequest):
     order_record = order.model_dump()
-    order_record["verified_file"] = f"generated_models/{order.model_id}_verified.stl"
-    with open("orders_database.jsonl", "a", encoding="utf-8") as db:
+    order_record["verified_file"] = os.path.join(MODELS_DIR, f"{order.model_id}_verified.stl")
+    with open(os.path.join(DATA_DIR, "orders_database.jsonl"), "a", encoding="utf-8") as db:
         db.write(json.dumps(order_record, ensure_ascii=False) + "\n")
     return {"status": "confirmed", "message": "Нарачката е примена! Проверениот STL фајл е подготвен за 3D печатач."}
