@@ -172,6 +172,7 @@ SYSTEM_PROMPT = """
 
 КРИТИЧНИ ПРАВИЛА ЗА `tripo_prompt`:
 - Дури и ако корисникот напише долг текст со барања за STEP фајлови, технички цртежи, документација или милиметри, во `tripo_prompt` НИКОГАШ не ги вклучувај тие зборови и НИКОГАШ не ставај бројки!
+- `tripo_prompt` МОРА да го именува точниот предмет што го побарал корисникот во првата порака (пр. куче, змеј, маска), преведен на англиски. НИКОГАШ генерички збор како "object" или "item". Не го губи предметот кога корисникот само одговара со димензии.
 - Напиши САМО краток, чист визуелен опис на самиот 3D објект во 10-20 зборови на англиски (пр. "A protective smartphone case shell with camera cutout, button openings, and textured grip back").
 - Во `cad_script` напиши ИСКЛУЧИВО краток, 100% валиден Python код со `trimesh` кој ја дефинира `final_mesh`.
 - Во `target_height_mm` стави ја висината во милиметри (минимум 15.0, максимум 220.0).
@@ -219,7 +220,10 @@ def health_check():
         "status": "online",
         "service": "Model D Backend",
         "tripo_enabled": bool(TRIPO_API_KEY),
-        "groq_enabled": bool(GROQ_API_KEY)
+        "groq_enabled": bool(GROQ_API_KEY),
+        "slicer_found": bool(shutil.which(SLICER_BIN) or os.path.exists(SLICER_BIN)),
+        "xvfb_found": bool(shutil.which("xvfb-run")),
+        "pymeshfix": pymeshfix is not None
     }
 
 @app.get("/test-tripo")
@@ -482,12 +486,14 @@ async def finalize_and_slice(final_mesh, model_id: str, ai_data: dict, tripo_deb
     grams_used = 0.0
     print_time_str = ""
     slicer_ok = False
+    slicer_err = ""
     try:
         proc = await asyncio.to_thread(
             lambda: subprocess.run(slicer_cmd, capture_output=True, text=True, timeout=180)
         )
         if proc.returncode != 0:
-            print("SLICER STDERR:", (proc.stderr or proc.stdout)[-600:])
+            slicer_err = (proc.stderr or proc.stdout or "")[-300:].strip()
+            print("SLICER STDERR:", slicer_err)
         elif os.path.exists(gcode_path):
             # статистиката е пред големиот config блок на крајот, затоа читаме ~400KB, не 100 линии
             size = os.path.getsize(gcode_path)
@@ -502,6 +508,7 @@ async def finalize_and_slice(final_mesh, model_id: str, ai_data: dict, tripo_deb
                 print_time_str = t.group(1).strip()
             slicer_ok = grams_used > 0
     except Exception as slice_err:
+        slicer_err = str(slice_err)[:300]
         print("SLICER ERROR:", slice_err)
 
     support_segments = []
@@ -536,13 +543,17 @@ async def finalize_and_slice(final_mesh, model_id: str, ai_data: dict, tripo_deb
     }
     slicer_settings = ai_data.get("slicer_settings") or default_slicer
 
-    base_msg = ai_data.get("message", "Моделот е подготвен за 3D печатење!")
+    base_msg = "Моделот е генериран."
     if is_fallback:
         base_msg += " ⚠ AI генераторот не успеа, па ова е УПРОСТЕН облик, не она што го опиша. Пробај повторно."
     if not final_mesh.is_watertight:
         base_msg += " ⚠ Мрежата не е целосно затворена, потребен е преглед од оператор пред печатење."
     if not slicer_ok:
         base_msg += " ⚠ Слајсерот не успеа: грамажата, времето и цената се груба проценка."
+        if slicer_err:
+            base_msg += f" [слајсер: {slicer_err[-160:]}]"
+    if final_mesh.is_watertight and slicer_ok and not is_fallback:
+        base_msg += " ✔ Мрежата е затворена и успешно слајсирана."
     return {
         "status": "ready",
         "model_id": model_id,
@@ -605,7 +616,8 @@ async def generate_3d(req: ChatRequest, request: Request):
 
         tripo_prompt = (ai_data.get("tripo_prompt") or ai_data.get("prompt") or "").strip()
         if not tripo_prompt:
-            tripo_prompt = "A single 3D printable ergonomic object on a flat solid base, clean geometry, white clay model"
+            first_user = next((m.get("content", "") for m in req.history if m.get("role") == "user"), "")
+            tripo_prompt = ("3D printable model, clean geometry, white clay: " + first_user)[:300]
 
         use_tripo = bool(TRIPO_API_KEY) and (ai_data.get("mode") == "tripo" or not is_pure_simple_cad)
 
@@ -646,7 +658,10 @@ async def generate_3d(req: ChatRequest, request: Request):
                 else:
                     final_mesh = trimesh.creation.box(extents=[h, h * 0.6, max(h * 0.3, 10.0)])
 
-        return await finalize_and_slice(final_mesh, model_id, ai_data, tripo_debug_note, is_fallback)
+        result = await finalize_and_slice(final_mesh, model_id, ai_data, tripo_debug_note, is_fallback)
+        result["tripo_prompt"] = tripo_prompt
+        result["message"] += f" [Испратено до генераторот: \"{tripo_prompt[:140]}\"]"
+        return result
     except Exception as e:
         print("3D/SLICER ERROR:", traceback.format_exc())
         return {
