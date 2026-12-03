@@ -15,6 +15,10 @@ import urllib.request
 import urllib.error
 import trimesh
 import numpy as np
+try:
+    import pymeshfix
+except Exception:
+    pymeshfix = None
 from groq import AsyncGroq
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -36,6 +40,8 @@ MODELS_DIR = os.path.join(DATA_DIR, "generated_models")
 os.makedirs(MODELS_DIR, exist_ok=True)
 app.mount("/models", StaticFiles(directory=MODELS_DIR), name="models")
 ADMIN_TOKEN = (os.environ.get("ADMIN_TOKEN") or "").strip()
+SLICER_BIN = (os.environ.get("SLICER_BIN") or "prusa-slicer").strip()   # на Windows: целата патека до prusa-slicer-console.exe
+MAX_PER_DAY = int(os.environ.get("MAX_PER_DAY") or 60)                  # вкупно генерирања дневно (заштита на Tripo кредити)
 
 _hits = defaultdict(deque)
 def rate_ok(ip: str, limit: int = 30, window: int = 3600) -> bool:
@@ -46,6 +52,16 @@ def rate_ok(ip: str, limit: int = 30, window: int = 3600) -> bool:
     if len(q) >= limit:
         return False
     q.append(now)
+    return True
+
+_day = {"d": "", "n": 0}
+def daily_ok() -> bool:
+    today = time.strftime("%Y-%m-%d")
+    if _day["d"] != today:
+        _day["d"], _day["n"] = today, 0
+    if _day["n"] >= MAX_PER_DAY:
+        return False
+    _day["n"] += 1
     return True
 
 GROQ_API_KEY = (os.environ.get("GROQ_API_KEY") or "").strip()
@@ -414,7 +430,7 @@ def extract_support_segments(gcode_path: str, max_segments: int = 6000):
         segs = segs[::step]
     return [[round(v, 1) for v in sg] for sg in segs]
 
-async def finalize_and_slice(final_mesh, model_id: str, ai_data: dict, tripo_debug_note: str = ""):
+async def finalize_and_slice(final_mesh, model_id: str, ai_data: dict, tripo_debug_note: str = "", is_fallback: bool = False):
     """Поправка, слајсер, потпори и цена. Го користат и текст и слика/скица."""
     verified_stl_path = os.path.join(MODELS_DIR, f"{model_id}_verified.stl")
     gcode_path = os.path.join(MODELS_DIR, f"{model_id}.gcode")
@@ -429,6 +445,15 @@ async def finalize_and_slice(final_mesh, model_id: str, ai_data: dict, tripo_deb
         trimesh.repair.fix_normals(final_mesh)
     except Exception as repair_err:
         print("MESH REPAIR WARNING:", str(repair_err))
+    # ако сѐ уште не е затворена, пробај pymeshfix (вистинска поправка на дупки)
+    if not final_mesh.is_watertight and pymeshfix is not None:
+        try:
+            v2, f2 = pymeshfix.clean_from_arrays(np.asarray(final_mesh.vertices, dtype=float), np.asarray(final_mesh.faces))
+            fixed = trimesh.Trimesh(v2, f2, process=True)
+            if len(fixed.faces) > 0 and abs(float(fixed.volume)) > 0:
+                final_mesh = fixed
+        except Exception as fix_err:
+            print("PYMESHFIX WARNING:", str(fix_err))
 
     # центар на bounding box (исто како слајсерот со --center), за да се поклопат потпорите со моделот
     final_mesh.apply_translation([
@@ -439,7 +464,7 @@ async def finalize_and_slice(final_mesh, model_id: str, ai_data: dict, tripo_deb
     final_mesh.export(verified_stl_path)
 
     slicer_cmd = [
-        "prusa-slicer",
+        SLICER_BIN,
         "--export-gcode",
         "--center", "150,150",
         "--bed-shape", "0x0,300x0,300x300,0x300",
@@ -512,8 +537,12 @@ async def finalize_and_slice(final_mesh, model_id: str, ai_data: dict, tripo_deb
     slicer_settings = ai_data.get("slicer_settings") or default_slicer
 
     base_msg = ai_data.get("message", "Моделот е подготвен за 3D печатење!")
+    if is_fallback:
+        base_msg += " ⚠ AI генераторот не успеа, па ова е УПРОСТЕН облик, не она што го опиша. Пробај повторно."
     if not final_mesh.is_watertight:
         base_msg += " ⚠ Мрежата не е целосно затворена, потребен е преглед од оператор пред печатење."
+    if not slicer_ok:
+        base_msg += " ⚠ Слајсерот не успеа: грамажата, времето и цената се груба проценка."
     return {
         "status": "ready",
         "model_id": model_id,
@@ -530,6 +559,8 @@ async def finalize_and_slice(final_mesh, model_id: str, ai_data: dict, tripo_deb
             "material_cost_mkd": material_cost,
             "selling_price_mkd": selling_price,
             "is_watertight": bool(final_mesh.is_watertight),
+            "repair_status": "ok" if (final_mesh.is_watertight and slicer_ok) else "needs_review",
+            "is_fallback": is_fallback,
             "slicer_ok": slicer_ok,
             "dimensions_mm": [round(x, 1) for x in final_mesh.extents]
         }
@@ -540,6 +571,8 @@ async def generate_3d(req: ChatRequest, request: Request):
     ip = (request.headers.get("x-forwarded-for") or (request.client.host if request.client else "x")).split(",")[0].strip()
     if not rate_ok(ip):
         return {"status": "needs_info", "message": "Премногу барања од оваа адреса. Пробај повторно подоцна."}
+    if not daily_ok():
+        return {"status": "needs_info", "message": "Дневниот лимит на генерирања е достигнат. Пробај утре."}
     if not groq_client:
         return {"status": "needs_info", "message": "Грешка: Нема поставено GROQ_API_KEY на серверот."}
 
@@ -566,6 +599,7 @@ async def generate_3d(req: ChatRequest, request: Request):
     try:
         final_mesh = None
         tripo_debug_note = ""
+        is_fallback = False
         full_user_text = " ".join([m.get("content", "").lower() for m in req.history if m.get("role") == "user"])
         is_pure_simple_cad = any(kw in full_user_text for kw in PURE_CAD_KEYWORDS) and len(full_user_text) < 90
 
@@ -585,6 +619,7 @@ async def generate_3d(req: ChatRequest, request: Request):
             except Exception as tripo_err:
                 tripo_debug_note = f" (Tripo забелешка: {str(tripo_err)})"
                 print("TRIPO FALLBACK:", traceback.format_exc())
+                is_fallback = True
 
         if final_mesh is None:
             script_code = (
@@ -602,6 +637,7 @@ async def generate_3d(req: ChatRequest, request: Request):
                     print("CAD FALLBACK:", traceback.format_exc())
 
             if final_mesh is None:
+                is_fallback = True
                 h = min(max(float(ai_data.get("target_height_mm") or 60.0), 15.0), 200.0)
                 if "konus" in full_user_text or "конус" in full_user_text or "elka" in full_user_text or "елка" in full_user_text:
                     final_mesh = trimesh.creation.cone(radius=h * 0.35, height=h)
@@ -610,7 +646,7 @@ async def generate_3d(req: ChatRequest, request: Request):
                 else:
                     final_mesh = trimesh.creation.box(extents=[h, h * 0.6, max(h * 0.3, 10.0)])
 
-        return await finalize_and_slice(final_mesh, model_id, ai_data, tripo_debug_note)
+        return await finalize_and_slice(final_mesh, model_id, ai_data, tripo_debug_note, is_fallback)
     except Exception as e:
         print("3D/SLICER ERROR:", traceback.format_exc())
         return {
@@ -628,6 +664,8 @@ async def generate_from_image(req: ImageRequest, request: Request):
     ip = (request.headers.get("x-forwarded-for") or (request.client.host if request.client else "x")).split(",")[0].strip()
     if not rate_ok(ip, limit=10):
         return {"status": "needs_info", "message": "Премногу барања од оваа адреса. Пробај повторно подоцна."}
+    if not daily_ok():
+        return {"status": "needs_info", "message": "Дневниот лимит на генерирања е достигнат. Пробај утре."}
     if not TRIPO_API_KEY:
         return {"status": "needs_info", "message": "Грешка: Нема поставено TRIPO_API_KEY на серверот."}
     try:
@@ -678,7 +716,10 @@ async def generate_from_image(req: ImageRequest, request: Request):
 
 @app.post("/api/order")
 async def create_order(order: OrderRequest):
+    if not re.fullmatch(r"[0-9a-f\-]{8}", order.model_id) or not os.path.exists(os.path.join(MODELS_DIR, f"{order.model_id}_verified.stl")):
+        return {"status": "error", "message": "Моделот не постои. Генерирај го повторно пред да нарачаш."}
     order_record = order.model_dump()
+    order_record["created_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
     order_record["verified_file"] = os.path.join(MODELS_DIR, f"{order.model_id}_verified.stl")
     with open(os.path.join(DATA_DIR, "orders_database.jsonl"), "a", encoding="utf-8") as db:
         db.write(json.dumps(order_record, ensure_ascii=False) + "\n")
