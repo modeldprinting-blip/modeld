@@ -173,6 +173,7 @@ SYSTEM_PROMPT = """
 КРИТИЧНИ ПРАВИЛА ЗА `tripo_prompt`:
 - Дури и ако корисникот напише долг текст со барања за STEP фајлови, технички цртежи, документација или милиметри, во `tripo_prompt` НИКОГАШ не ги вклучувај тие зборови и НИКОГАШ не ставај бројки!
 - `tripo_prompt` МОРА да го именува точниот предмет што го побарал корисникот во првата порака (пр. куче, змеј, маска), преведен на англиски. НИКОГАШ генерички збор како "object" или "item". Не го губи предметот кога корисникот само одговара со димензии.
+- НИКОГАШ не користи зборови "flat", "silhouette", "plate", "relief", "plaque", "2D" освен ако корисникот изречно бара рамна плочка. Објектот мора да е полн 3D волумен со вистинска длабочина (пр. куче: целосна 3D фигура на куче што седи).
 - Напиши САМО краток, чист визуелен опис на самиот 3D објект во 10-20 зборови на англиски (пр. "A protective smartphone case shell with camera cutout, button openings, and textured grip back").
 - Во `cad_script` напиши ИСКЛУЧИВО краток, 100% валиден Python код со `trimesh` кој ја дефинира `final_mesh`.
 - Во `target_height_mm` стави ја висината во милиметри (минимум 15.0, максимум 220.0).
@@ -194,7 +195,7 @@ SYSTEM_PROMPT = """
     "print_speed": "50 mm/s",
     "adhesion": "Skirt / Brim 5mm"
   },
-  "tripo_prompt": "A single 3D printable solid object on a flat base, clean geometry, no floating parts, untextured white clay model: [краток визуелен опис на англиски]",
+  "tripo_prompt": "A full 3D volumetric printable figure, clean geometry, no floating parts, untextured white clay model, standing on a small round base: [краток визуелен опис на англиски]",
   "target_height_mm": 100.0,
   "cad_script": "final_mesh = trimesh.creation.box(extents=[80.0, 80.0, 100.0])"
 }
