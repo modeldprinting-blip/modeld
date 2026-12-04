@@ -9,3 +9,4 @@ networkx
 manifold3d
 pydantic
 pymeshfix
+fast-simplification
