@@ -904,14 +904,6 @@ def repair_mesh(mesh):
         trimesh.repair.fix_normals(mesh)
     except Exception as e:
         log("REPAIR", "fill/normals", e)
-    if not mesh.is_watertight and pymeshfix is not None:
-        try:
-            v2, f2 = pymeshfix.clean_from_arrays(np.asarray(mesh.vertices, dtype=float), np.asarray(mesh.faces))
-            fixed = trimesh.Trimesh(v2, f2, process=True)
-            if len(fixed.faces) > 0 and abs(float(fixed.volume)) > 0:
-                mesh = fixed
-        except Exception as e:
-            log("REPAIR", "pymeshfix", e)
     # Премногу триаголници го забавуваат слајсерот (може да виси). Ако е возможно, поедностави.
     try:
         if len(mesh.faces) > MAX_FACES:
@@ -921,6 +913,14 @@ def repair_mesh(mesh):
                 mesh = simp
     except Exception as e:
         log("REPAIR", "simplify", e)
+    if not mesh.is_watertight and pymeshfix is not None:
+        try:
+            v2, f2 = pymeshfix.clean_from_arrays(np.asarray(mesh.vertices, dtype=float), np.asarray(mesh.faces))
+            fixed = trimesh.Trimesh(v2, f2, process=True)
+            if len(fixed.faces) > 0 and abs(float(fixed.volume)) > 0:
+                mesh = fixed
+        except Exception as e:
+            log("REPAIR", "pymeshfix", e)
     return mesh
 
 
