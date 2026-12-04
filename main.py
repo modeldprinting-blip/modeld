@@ -755,7 +755,7 @@ def clean_history(history: list) -> list:
 
 
 GROQ_MODELS = [m.strip() for m in (os.environ.get("GROQ_MODELS") or
-               "llama-3.3-70b-versatile,llama-3.1-8b-instant,openai/gpt-oss-120b").split(",") if m.strip()]
+               "openai/gpt-oss-120b,llama-3.3-70b-versatile,llama-3.1-8b-instant").split(",") if m.strip()]
 _DEAD_MODELS: set = set()
 
 
@@ -925,7 +925,7 @@ def repair_mesh(mesh):
 
 
 # ---------------------------------------------------------------- слајсер
-_slicer_sem = asyncio.Semaphore(2)
+_slicer_sem = asyncio.Semaphore(1)
 
 
 def extract_support_segments(gcode_path: str, max_segments: int = 6000):
