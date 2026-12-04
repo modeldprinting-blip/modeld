@@ -1,52 +1,159 @@
+"""
+Model D — backend v5
+AI текст/слика -> 3D модел -> проверка и поправка -> слајсер (PrusaSlicer) -> цена.
+
+Нови работи во v5:
+  * Задачи (jobs) со прогрес: /api/generate и /api/generate-image враќаат job_id, а /api/job/{id} го дава статусот.
+  * Проверка на квалитет (quality gate) по секое генерирање + автоматски нов обид со подобрен опис.
+  * Самоподобрување (learning): секое генерирање се бележи; од грешките се градат "лекции"
+    (забранети зборови + примери што успеале) што автоматски влегуваат во упатството за Groq.
+  * Цената се пресметува на серверот (клиентот не може да ја менува).
+  * Лимити (по IP, дневен), валидација, чистење на стари фајлови, Telegram известување (опционално).
+
+Променливи (Railway -> Variables):
+  GROQ_API_KEY, TRIPO_API_KEY            (задолжителни)
+  PORT=8000, DATA_DIR=/data (+ Volume)   (препорачано)
+  MAX_PER_DAY=60                         вкупно генерирања дневно
+  MAX_RETRIES=1                          автоматски нови обиди кога проверката паѓа (троши Tripo кредити)
+  ALLOWED_ORIGINS=https://5dweb.vercel.app   (опционално, по подразбирање *)
+  ADMIN_TOKEN=...                        за /api/learning?token=...
+  TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID   (опционално, известување за нова нарачка)
+  SLICER_BIN                             (само за локално на Windows)
+"""
 import os
 import re
 import ssl
 import json
 import uuid
+import hmac
 import base64
 import time
 import shutil
-from collections import defaultdict, deque
 import math
+import random
+import hashlib
 import asyncio
 import subprocess
 import traceback
 import urllib.request
 import urllib.error
-import trimesh
+from collections import defaultdict, deque, Counter
+
 import numpy as np
+import trimesh
+
 try:
     import pymeshfix
 except Exception:
     pymeshfix = None
+try:
+    from scipy import sparse
+    from scipy.sparse.csgraph import connected_components
+except Exception:
+    sparse = None
+    connected_components = None
+
 from groq import AsyncGroq
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-app = FastAPI(title="Model D — AI 3D CAD & Slicer Engine")
+VERSION = "5.0"
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-# На Railway: додај Volume (на пр. /data) и постави променлива DATA_DIR=/data, инаку нарачките и моделите се бришат при секој deploy
+# ---------------------------------------------------------------- конфигурација
 DATA_DIR = os.environ.get("DATA_DIR", ".")
 MODELS_DIR = os.path.join(DATA_DIR, "generated_models")
+ORDERS_PATH = os.path.join(DATA_DIR, "orders_database.jsonl")
+LEARN_LOG = os.path.join(DATA_DIR, "learning.jsonl")
+LESSONS_PATH = os.path.join(DATA_DIR, "lessons.json")
 os.makedirs(MODELS_DIR, exist_ok=True)
-app.mount("/models", StaticFiles(directory=MODELS_DIR), name="models")
-ADMIN_TOKEN = (os.environ.get("ADMIN_TOKEN") or "").strip()
-SLICER_BIN = (os.environ.get("SLICER_BIN") or "prusa-slicer").strip()   # на Windows: целата патека до prusa-slicer-console.exe
-MAX_PER_DAY = int(os.environ.get("MAX_PER_DAY") or 60)                  # вкупно генерирања дневно (заштита на Tripo кредити)
 
+GROQ_API_KEY = (os.environ.get("GROQ_API_KEY") or "").strip()
+TRIPO_API_KEY = (os.environ.get("TRIPO_API_KEY") or "").strip()
+ADMIN_TOKEN = (os.environ.get("ADMIN_TOKEN") or "").strip()
+SLICER_BIN = (os.environ.get("SLICER_BIN") or "prusa-slicer").strip()
+TELEGRAM_BOT_TOKEN = (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
+TELEGRAM_CHAT_ID = (os.environ.get("TELEGRAM_CHAT_ID") or "").strip()
+
+
+def _int_env(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name) or default)
+    except ValueError:
+        return default
+
+
+MAX_PER_DAY = _int_env("MAX_PER_DAY", 60)
+MAX_RETRIES = max(0, min(_int_env("MAX_RETRIES", 1), 2))
+MODEL_TTL_DAYS = _int_env("MODEL_TTL_DAYS", 14)
+
+BED_MM = 300.0          # печатач 30 x 30 cm
+MAX_XY_MM = 285.0       # маргина од работ
+MIN_H_MM, MAX_H_MM = 15.0, 220.0
+MARKUP = 3.0            # цена = цена на пластика x 3
+MIN_COST_MKD = 10
+MIN_PRICE_MKD = 150
+SLICER_REF_DENSITY = 1.24   # PrusaSlicer по подразбирање (PLA)
+
+MATERIALS = {
+    "PLA":  {"label": "PLA", "note": "стандардна, лесна за печатење, за декор и прототипови", "price_per_g": 1.5, "density": 1.24},
+    "PETG": {"label": "PETG", "note": "поиздржлива, отпорна на влага, до ~70°C", "price_per_g": 1.8, "density": 1.27},
+    "ABS":  {"label": "ABS", "note": "отпорна на топлина (~95°C), механички делови", "price_per_g": 1.7, "density": 1.04},
+    "TPU":  {"label": "TPU", "note": "флексибилна, за заштитни и меки делови", "price_per_g": 2.6, "density": 1.21},
+}
+MATERIAL_PRICES_MKD_PER_G = {k: v["price_per_g"] for k, v in MATERIALS.items()}
+
+STAGES = [
+    ("understand", "Разбирање на барањето"),
+    ("generate", "Генерирање на 3D форма"),
+    ("repair", "Поправка и проверка на мрежата"),
+    ("slice", "Слајсирање и потпори"),
+    ("verify", "Финални проверки"),
+]
+STAGE_INDEX = {k: i for i, (k, _) in enumerate(STAGES)}
+
+TRIPO_TASK_URL = "https://api.tripo3d.ai/v2/openapi/task"
+TRIPO_UPLOAD_URL = "https://api.tripo3d.ai/v2/openapi/upload"
+TRIPO_BALANCE_URL = "https://api.tripo3d.ai/v2/openapi/user/balance"
+
+app = FastAPI(title="Model D — AI 3D CAD & Slicer Engine", version=VERSION)
+
+_origins = [o.strip() for o in (os.environ.get("ALLOWED_ORIGINS") or "*").split(",") if o.strip()]
+if "*" in _origins:
+    app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+else:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_origins,
+        allow_origin_regex=r"^http://(localhost|127\.0\.0\.1)(:\d+)?$",
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+app.mount("/models", StaticFiles(directory=MODELS_DIR), name="models")
+
+groq_client = AsyncGroq(api_key=GROQ_API_KEY) if GROQ_API_KEY else None
+
+ssl_ctx = ssl.create_default_context()
+no_proxy_opener = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    urllib.request.HTTPHandler(),
+    urllib.request.HTTPSHandler(context=ssl_ctx),
+)
+BROWSER_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+
+def log(tag: str, *msg):
+    print(f"[{time.strftime('%H:%M:%S')}] [{tag}]", *msg, flush=True)
+
+
+# ---------------------------------------------------------------- лимити
 _hits = defaultdict(deque)
-def rate_ok(ip: str, limit: int = 30, window: int = 3600) -> bool:
+
+
+def rate_ok(key: str, limit: int = 30, window: int = 3600) -> bool:
     now = time.time()
-    q = _hits[ip]
+    q = _hits[key]
     while q and now - q[0] > window:
         q.popleft()
     if len(q) >= limit:
@@ -54,7 +161,10 @@ def rate_ok(ip: str, limit: int = 30, window: int = 3600) -> bool:
     q.append(now)
     return True
 
+
 _day = {"d": "", "n": 0}
+
+
 def daily_ok() -> bool:
     today = time.strftime("%Y-%m-%d")
     if _day["d"] != today:
@@ -64,58 +174,44 @@ def daily_ok() -> bool:
     _day["n"] += 1
     return True
 
-GROQ_API_KEY = (os.environ.get("GROQ_API_KEY") or "").strip()
-TRIPO_API_KEY = (os.environ.get("TRIPO_API_KEY") or "").strip()
 
-groq_client = AsyncGroq(api_key=GROQ_API_KEY) if GROQ_API_KEY else None
+def client_ip(request) -> str:
+    fwd = request.headers.get("x-forwarded-for") or ""
+    if fwd:
+        return fwd.split(",")[0].strip()
+    return request.client.host if getattr(request, "client", None) else "x"
 
-# Директен HTTPS + HTTP opener без системски proxy променливи
-ssl_ctx = ssl.create_default_context()
-no_proxy_opener = urllib.request.build_opener(
-    urllib.request.ProxyHandler({}),
-    urllib.request.HTTPHandler(),
-    urllib.request.HTTPSHandler(context=ssl_ctx)
-)
 
-BROWSER_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+def ip_tag(ip: str) -> str:
+    return hashlib.sha256(("md5salt" + ip).encode()).hexdigest()[:10]
 
+
+# ---------------------------------------------------------------- HTTP помошници
 def clean_url(raw_url: str) -> str:
     u = str(raw_url).strip()
     m = re.search(r"https?://[^\s\]\)\"']+", u)
     return m.group(0) if m else u.strip("[]()\"' ")
 
+
 def http_json_request(url: str, headers: dict, payload: dict | None = None, timeout: int = 60) -> dict:
-    target_url = clean_url(url)
-    req_headers = {
-        "User-Agent": BROWSER_USER_AGENT,
-        "Accept": "application/json",
-        **headers
-    }
-    data_bytes = json.dumps(payload).encode("utf-8") if payload is not None else None
     req = urllib.request.Request(
-        target_url,
-        data=data_bytes,
-        headers=req_headers,
-        method="POST" if payload is not None else "GET"
+        clean_url(url),
+        data=json.dumps(payload).encode("utf-8") if payload is not None else None,
+        headers={"User-Agent": BROWSER_USER_AGENT, "Accept": "application/json", **headers},
+        method="POST" if payload is not None else "GET",
     )
     try:
         with no_proxy_opener.open(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
-        err_body = e.read().decode("utf-8", errors="ignore")
-        raise RuntimeError(f"HTTP {e.code}: {err_body}")
+        raise RuntimeError(f"HTTP {e.code}: {e.read().decode('utf-8', errors='ignore')[:400]}")
+
 
 def http_download_bytes(url: str, timeout: int = 90) -> bytes:
-    target_url = clean_url(url)
-    req = urllib.request.Request(
-        target_url,
-        headers={
-            "User-Agent": BROWSER_USER_AGENT,
-            "Accept": "*/*"
-        }
-    )
+    req = urllib.request.Request(clean_url(url), headers={"User-Agent": BROWSER_USER_AGENT, "Accept": "*/*"})
     with no_proxy_opener.open(req, timeout=timeout) as resp:
         return resp.read()
+
 
 def http_upload_file(url: str, headers: dict, filename: str, content: bytes, content_type: str, timeout: int = 60) -> dict:
     boundary = "----modeld" + uuid.uuid4().hex
@@ -130,59 +226,441 @@ def http_upload_file(url: str, headers: dict, filename: str, content: bytes, con
             "User-Agent": BROWSER_USER_AGENT,
             "Accept": "application/json",
             "Content-Type": f"multipart/form-data; boundary={boundary}",
-            **headers
+            **headers,
         },
-        method="POST"
+        method="POST",
     )
     try:
         with no_proxy_opener.open(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
-        raise RuntimeError(f"HTTP {e.code}: {e.read().decode('utf-8', errors='ignore')}")
+        raise RuntimeError(f"HTTP {e.code}: {e.read().decode('utf-8', errors='ignore')[:400]}")
 
-MATERIAL_PRICES_MKD_PER_G = {
-    "PLA": 1.5,
-    "PETG": 1.8,
-    "ABS": 1.7,
-    "TPU": 2.6
-}
 
+# ---------------------------------------------------------------- геометрија: проверка на квалитет
+def component_labels(faces: np.ndarray, n_vertices: int) -> np.ndarray:
+    """Етикета на поврзана компонента за секое лице."""
+    if len(faces) == 0:
+        return np.zeros(0, dtype=int)
+    if sparse is None:
+        return np.zeros(len(faces), dtype=int)
+    rows = np.concatenate([faces[:, 0], faces[:, 1], faces[:, 2]])
+    cols = np.concatenate([faces[:, 1], faces[:, 2], faces[:, 0]])
+    g = sparse.coo_matrix((np.ones(len(rows)), (rows, cols)), shape=(n_vertices, n_vertices))
+    _, lab = connected_components(g, directed=False)
+    return lab[faces[:, 0]]
+
+
+def face_volumes(vertices: np.ndarray, faces: np.ndarray) -> np.ndarray:
+    v0, v1, v2 = vertices[faces[:, 0]], vertices[faces[:, 1]], vertices[faces[:, 2]]
+    return np.einsum("ij,ij->i", v0, np.cross(v1, v2)) / 6.0
+
+
+def drop_debris(vertices: np.ndarray, faces: np.ndarray, min_ratio: float = 0.01):
+    """Ги отстранува ситните парчиња што Tripo понекогаш ги остава (помали од 1% од најголемото тело)."""
+    if len(faces) == 0:
+        return vertices, faces, 0
+    lab = component_labels(faces, len(vertices))
+    n = int(lab.max()) + 1
+    if n <= 1:
+        return vertices, faces, 0
+    vols = np.abs(np.bincount(lab, weights=face_volumes(vertices, faces), minlength=n))
+    if vols.max() <= 0:
+        return vertices, faces, 0
+    keep_labels = vols >= vols.max() * min_ratio
+    keep = keep_labels[lab]
+    if keep.all():
+        return vertices, faces, 0
+    f = faces[keep]
+    used, inv = np.unique(f, return_inverse=True)
+    return vertices[used], inv.reshape(-1, 3), int((~keep_labels).sum())
+
+
+def assess_mesh(vertices, faces, watertight: bool, expect_flat: bool = False) -> dict:
+    """Проверка дали обликот е разумен за печатење. Враќа метрики, проблеми и оценка."""
+    v = np.asarray(vertices, dtype=float)
+    f = np.asarray(faces, dtype=int)
+    issues = []
+    if len(f) == 0 or len(v) == 0:
+        return {"dims": [0, 0, 0], "volume_cm3": 0.0, "issues": [{"id": "empty", "severity": "fail", "text": "Празна мрежа."}],
+                "score": 0, "hard_fail": True, "overhang_pct": 0.0, "components": 0, "watertight": False}
+    mn, mx = v.min(axis=0), v.max(axis=0)
+    dims = mx - mn
+    max_xy = float(max(dims[0], dims[1]))
+    z = float(dims[2])
+    vol = float(abs(face_volumes(v, f).sum()))
+
+    if max(dims) < 10.0:
+        issues.append({"id": "tiny", "severity": "fail", "text": "Моделот е премногу мал."})
+    if vol < 50.0:
+        issues.append({"id": "no_volume", "severity": "fail", "text": "Моделот нема волумен (рамна површина)."})
+    if not expect_flat and z < max(3.0, 0.1 * max_xy) and max(dims) >= 10.0:
+        issues.append({"id": "too_flat", "severity": "fail", "text": "Облик е премногу рамен/тенок, не е целосна 3D форма."})
+
+    lab = component_labels(f, len(v))
+    n_comp = int(lab.max()) + 1 if len(lab) else 0
+    if n_comp > 1:
+        vols = np.abs(np.bincount(lab, weights=face_volumes(v, f), minlength=n_comp))
+        order = np.argsort(-vols)
+        big = [int(i) for i in order if vols[i] >= 0.02 * vols[order[0]]]
+        boxes = {}
+        for i in big:
+            vi = v[np.unique(f[lab == i])]
+            boxes[i] = (vi.min(axis=0), vi.max(axis=0))
+        floating = 0
+        for i in big[1:]:
+            lo, hi = boxes[i]
+            if lo[2] - mn[2] <= 2.0:
+                continue  # стои на плочата
+            touches = False
+            for j in big:
+                if j == i:
+                    continue
+                lo2, hi2 = boxes[j]
+                if np.all(lo - 1.0 <= hi2) and np.all(hi + 1.0 >= lo2):
+                    touches = True
+                    break
+            if not touches:
+                floating += 1
+        if floating:
+            issues.append({"id": "floating", "severity": "fail", "text": f"{floating} дел(ови) лебдат во воздух, не се спојени со моделот."})
+        if len(big) > 1 and not floating:
+            issues.append({"id": "multi_body", "severity": "warn", "text": f"Моделот е составен од {len(big)} одделни тела."})
+
+    if not watertight:
+        issues.append({"id": "not_watertight", "severity": "warn", "text": "Мрежата не е целосно затворена."})
+
+    # надвиси (површини што гледаат надолу под ~45°, не на плочата)
+    tri = v[f]
+    nrm = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    area = np.linalg.norm(nrm, axis=1) / 2.0
+    safe = np.where(area > 1e-12, area * 2.0, 1.0)
+    nz = nrm[:, 2] / safe
+    zmin_face = tri[:, :, 2].min(axis=1)
+    over = (nz < -0.7071) & (zmin_face > mn[2] + 0.6)
+    tot = float(area.sum()) or 1.0
+    overhang_pct = round(float(area[over].sum()) / tot * 100.0, 1)
+
+    fails = sum(1 for i in issues if i["severity"] == "fail")
+    warns = sum(1 for i in issues if i["severity"] == "warn")
+    return {
+        "dims": [round(float(x), 1) for x in dims],
+        "volume_cm3": round(vol / 1000.0, 2),
+        "issues": issues,
+        "score": max(0, 100 - 40 * fails - 10 * warns),
+        "hard_fail": fails > 0,
+        "overhang_pct": overhang_pct,
+        "components": n_comp,
+        "watertight": bool(watertight),
+    }
+
+
+# ---------------------------------------------------------------- цена и материјали
+def parse_print_minutes(s: str) -> int:
+    """'1d 2h 16m 3s' -> минути."""
+    if not s:
+        return 0
+    tot = 0.0
+    for num, unit in re.findall(r"(\d+(?:\.\d+)?)\s*([dhms])", s):
+        n = float(num)
+        tot += n * {"d": 1440, "h": 60, "m": 1, "s": 1 / 60}[unit]
+    return int(round(tot))
+
+
+def format_minutes(m: int) -> str:
+    h, mm = divmod(int(m), 60)
+    return f"{h}h {mm}m" if h else f"{mm}m"
+
+
+def material_table(grams_ref: float) -> dict:
+    """Грамажа и цена по материјал. Слајсерот брои со густина на PLA, па другите се коригираат."""
+    out = {}
+    for name, info in MATERIALS.items():
+        g = grams_ref * info["density"] / SLICER_REF_DENSITY
+        cost = max(round(g * info["price_per_g"]), MIN_COST_MKD)
+        out[name] = {
+            "grams": round(g, 1),
+            "cost_mkd": int(cost),
+            "price_mkd": int(max(round(cost * MARKUP), MIN_PRICE_MKD)),
+        }
+    return out
+
+
+def estimate_grams(volume_cm3: float) -> float:
+    """Груба проценка кога слајсерот не работи (обвивка + 20% пополнување)."""
+    return max(round(volume_cm3 * SLICER_REF_DENSITY * 0.45, 1), 1.5)
+
+
+def build_checks(assess: dict, slicer_ok: bool, supports_n: int, dims, is_fallback: bool, slicer_err: str = "") -> list:
+    ids = {i["id"] for i in assess["issues"]}
+    fits = max(dims[0], dims[1]) <= BED_MM and dims[2] <= BED_MM
+    checks = [
+        {"id": "watertight", "label": "Затворена мрежа (watertight)", "ok": "not_watertight" not in ids,
+         "detail": "Нема дупки." if "not_watertight" not in ids else "Има отворени рабови, потребен е преглед."},
+        {"id": "bed", "label": "Се вклопува на плочата 30 × 30 cm", "ok": fits,
+         "detail": f"{dims[0]} × {dims[1]} × {dims[2]} mm"},
+        {"id": "shape", "label": "Цврста 3D форма", "ok": not ({"too_flat", "no_volume", "tiny"} & ids),
+         "detail": "Облик со волумен." if not ({"too_flat", "no_volume", "tiny"} & ids) else "Облик е премногу тенок или мал."},
+        {"id": "floating", "label": "Нема лебдечки делови", "ok": "floating" not in ids,
+         "detail": "Сите делови се спојени." if "floating" not in ids else "Некои делови не се спојени."},
+        {"id": "slicer", "label": "Слајсер (PrusaSlicer)", "ok": bool(slicer_ok),
+         "detail": "G-code е создаден." if slicer_ok else ("Не успеа" + (f": {slicer_err[-120:]}" if slicer_err else "") + ". Грамажата е проценка.")},
+        {"id": "supports", "label": "Потпори", "ok": None,
+         "detail": (f"Автоматски потпори ({supports_n} линии во прегледот)." if supports_n else
+                    ("Не се потребни." if slicer_ok else "Непознато без слајсер."))},
+    ]
+    if is_fallback:
+        checks.insert(0, {"id": "fallback", "label": "AI генераторот", "ok": False,
+                          "detail": "Не успеа. Ова е упростен облик, не она што го опиша."})
+    return checks
+
+
+def build_result(*, model_id, ai_data, grams_ref, print_time_str, dims, watertight, slicer_ok, slicer_err,
+                 supports, is_fallback, assess, tripo_prompt="", attempts=1, note="") -> dict:
+    mats = material_table(grams_ref)
+    rec = ai_data.get("recommended_material")
+    rec = rec if rec in MATERIALS else "PLA"
+    minutes = parse_print_minutes(print_time_str)
+    if minutes <= 0:
+        minutes = max(int(grams_ref * 3.5), 12)
+        print_time_str = format_minutes(minutes)
+    is_estimate = not slicer_ok
+    msgs = []
+    if is_fallback:
+        msgs.append("⚠ AI генераторот не успеа, па ова е упростен облик. Пробај повторно.")
+    if not watertight:
+        msgs.append("⚠ Мрежата не е целосно затворена, потребен е преглед од оператор пред печатење.")
+    if is_estimate:
+        msgs.append("⚠ Слајсерот не успеа: грамажата, времето и цената се груба проценка.")
+    if not msgs:
+        msgs.append("✔ Моделот е затворен, слајсиран и спремен за печатење.")
+    if note:
+        msgs.append(note)
+    return {
+        "status": "ready",
+        "model_id": model_id,
+        "stl_url": f"/models/{model_id}_verified.stl",
+        "gcode_url": f"/models/{model_id}.gcode" if slicer_ok else None,
+        "supports": supports,
+        "message": " ".join(msgs),
+        "recommended_material": rec,
+        "material_reason": ai_data.get("material_reason") or "Оптимален материјал според намената.",
+        "slicer_settings": ai_data.get("slicer_settings") or {
+            "layer_height": "0.20 mm", "infill": "20%", "walls": "3 периметри", "supports": "Auto",
+            "adhesion": "Brim 5 mm",
+        },
+        "tripo_prompt": tripo_prompt,
+        "prices": mats,
+        "stats": {
+            "grams": mats[rec]["grams"],
+            "print_time": print_time_str,
+            "print_minutes": minutes,
+            "material_cost_mkd": mats[rec]["cost_mkd"],
+            "selling_price_mkd": mats[rec]["price_mkd"],
+            "is_watertight": bool(watertight),
+            "repair_status": "ok" if (watertight and slicer_ok and not is_fallback) else "needs_review",
+            "is_fallback": bool(is_fallback),
+            "is_estimate": is_estimate,
+            "slicer_ok": bool(slicer_ok),
+            "attempts": attempts,
+            "overhang_pct": assess.get("overhang_pct", 0.0),
+            "dimensions_mm": [round(float(x), 1) for x in dims],
+        },
+        "checks": build_checks(assess, slicer_ok, len(supports), dims, is_fallback, slicer_err),
+    }
+
+
+# ---------------------------------------------------------------- учење од грешки
+BASE_AVOID = ["flat", "silhouette", "plate", "relief", "plaque", "2d", "outline", "sticker", "wafer"]
+STOPWORDS = set("the a an of on in with and for to from its it is are very small big large single model object clean geometry white clay "
+                "printable solid base round standing upright full volumetric figure untextured floating parts no".split())
+_RECORDS: dict = {}
+_LESSONS: dict = {"avoid_words": [], "good_examples": [], "bad_examples": [], "issue_counts": {}, "total": 0, "ok_rate": None}
+
+
+def tokenize(text: str) -> list:
+    return re.findall(r"[a-z0-9]{2,}", (text or "").lower())
+
+
+def update_lessons(records: list) -> dict:
+    """Од дневникот на генерирања прави: забранети зборови, добри примери и чести проблеми."""
+    tok = defaultdict(lambda: [0, 0])
+    issue_counts = Counter()
+    good, bad = [], []
+    ok_n = 0
+    for r in records:
+        attempts = r.get("attempts_log") or []
+        for idx, a in enumerate(attempts):
+            is_bad = not a.get("ok")
+            if r.get("rating") == -1 and idx == len(attempts) - 1:
+                is_bad = True
+            for t in set(tokenize(a.get("prompt", ""))):
+                if t in STOPWORDS:
+                    continue
+                tok[t][0] += 1
+                tok[t][1] += 1 if is_bad else 0
+            for i in a.get("issues", []):
+                issue_counts[i] += 1
+        final_ok = bool(r.get("ok")) and r.get("rating") != -1
+        ok_n += 1 if final_ok else 0
+        ex = {"request": (r.get("user_text") or "")[:120], "prompt": r.get("tripo_prompt", "")[:200]}
+        if final_ok and r.get("rating") == 1 and ex["prompt"]:
+            good.append(ex)
+        elif final_ok and len(attempts) <= 1 and ex["prompt"] and r.get("rating") is None:
+            good.append(ex)
+        elif not final_ok and ex["prompt"]:
+            ex["issues"] = (attempts[-1].get("issues") if attempts else []) or []
+            bad.append(ex)
+    avoid = sorted([t for t, (n, b) in tok.items() if n >= 6 and b / n >= 0.6 and t not in BASE_AVOID and len(t) >= 3])
+    seen, good_u = set(), []
+    for ex in reversed(good):
+        key = ex["prompt"]
+        if key in seen:
+            continue
+        seen.add(key)
+        good_u.append(ex)
+        if len(good_u) >= 6:
+            break
+    return {
+        "avoid_words": avoid[:20],
+        "good_examples": good_u,
+        "bad_examples": bad[-4:],
+        "issue_counts": dict(issue_counts.most_common(8)),
+        "total": len(records),
+        "ok_rate": round(ok_n / len(records), 2) if records else None,
+        "updated": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+
+
+def build_lessons_block(lessons: dict) -> str:
+    parts = []
+    avoid = BASE_AVOID + [w for w in lessons.get("avoid_words", []) if w not in BASE_AVOID]
+    parts.append("Зборови што често даваат лош резултат во tripo_prompt (избегнувај ги, освен ако се суштински за предметот): " + ", ".join(avoid) + ".")
+    ex = lessons.get("good_examples") or []
+    if ex:
+        parts.append("Примери на опис што успеаја (барање -> tripo_prompt):")
+        for e in ex[:5]:
+            parts.append(f'- "{e["request"]}" -> "{e["prompt"]}"')
+    issues = lessons.get("issue_counts") or {}
+    labels = {"too_flat": "рамни облици", "floating": "лебдечки делови", "tiny": "премногу мали модели",
+              "no_volume": "модели без волумен", "not_watertight": "отворена мрежа"}
+    common = [labels[k] for k in issues if k in labels][:3]
+    if common:
+        parts.append("Чести проблеми досега: " + ", ".join(common) + ". Опиши ги предметите како цврсти, дебели, поврзани 3D форми.")
+    return "\nИСКУСТВО ОД ПРЕТХОДНИ ГЕНЕРИРАЊА (автоматски научено):\n" + "\n".join(parts) + "\n"
+
+
+def sanitize_prompt(prompt: str, avoid_words: list, wants_flat: bool = False) -> str:
+    p = str(prompt or "").strip()
+    if not wants_flat:
+        for w in set(BASE_AVOID + list(avoid_words or [])):
+            p = re.sub(rf"\b{re.escape(w)}\b", "", p, flags=re.I)
+    p = re.sub(r"\s{2,}", " ", p)
+    p = re.sub(r"\s+([,.;:])", r"\1", p)
+    p = re.sub(r"([,;])\s*([,;])+", r"\1", p)
+    p = p.strip(" ,.;:")
+    return p[:300]
+
+
+def harden_prompt(prompt: str, issues: list) -> tuple:
+    """Подобрен опис за нов обид, зависно од тоа што не успеало."""
+    extra = "thick chunky solid 3D volume, all parts firmly connected, standing upright on a small round base"
+    neg = "flat, thin, 2D, relief, plate, floating parts, fragments"
+    p = sanitize_prompt(prompt, [], False)
+    return f"{p}, {extra}"[:300], neg
+
+
+def load_learning():
+    global _LESSONS
+    recs = {}
+    try:
+        if os.path.exists(LEARN_LOG):
+            with open(LEARN_LOG, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        d = json.loads(line)
+                    except ValueError:
+                        continue
+                    if d.get("feedback"):
+                        r = recs.get(d.get("id"))
+                        if r is not None:
+                            r["rating"] = d.get("rating")
+                    elif d.get("id"):
+                        recs[d["id"]] = d
+    except Exception as e:
+        log("LEARN", "load error", e)
+    ordered = sorted(recs.values(), key=lambda r: r.get("ts", 0))[-2000:]
+    _RECORDS.clear()
+    _RECORDS.update({r["id"]: r for r in ordered})
+    _LESSONS = update_lessons(ordered)
+
+
+def _append_learn(d: dict):
+    try:
+        with open(LEARN_LOG, "a", encoding="utf-8") as f:
+            f.write(json.dumps(d, ensure_ascii=False) + "\n")
+    except Exception as e:
+        log("LEARN", "write error", e)
+
+
+def record_generation(rec: dict):
+    rec["ts"] = int(time.time())
+    _RECORDS[rec["id"]] = rec
+    _append_learn(rec)
+    global _LESSONS
+    _LESSONS = update_lessons(list(_RECORDS.values())[-2000:])
+    try:
+        with open(LESSONS_PATH, "w", encoding="utf-8") as f:
+            json.dump(_LESSONS, f, ensure_ascii=False, indent=1)
+    except Exception:
+        pass
+
+
+load_learning()
+
+# ---------------------------------------------------------------- упатство за Groq
 PURE_CAD_KEYWORDS = [
-    "kocka", "коцка", "kvadar", "квадар", "prsten", "прстен",
-    "cilindar", "цилиндар", "plocka", "плочка", "cevka", "цевка",
-    "konus", "конус", "podloska", "подлошка", "kapak", "капак"
+    "kocka", "коцка", "kvadar", "квадар", "prsten", "прстен", "cilindar", "цилиндар", "plocka", "плочка",
+    "cevka", "цевка", "konus", "конус", "podloska", "подлошка", "kapak", "капак",
 ]
 
 SYSTEM_PROMPT = """
 Ти си главен 3D CAD инженер и консултант за 3D печатење на платформата Model D.
+Печатачот има плоча 30x30 cm; максимална висина на моделот 220 mm, максимална ширина 285 mm.
 Кога корисникот бара 3D модел, провери дали ги има следните информации:
 1. Точни димензии (висина, ширина/дијаметар во mm или cm).
 2. Намена / услови на користење (топлина, тежина, надворешна употреба, контакт со течности).
 3. Специфични делови (пр. рачка, дупки за штрафови, дебелина на ѕид).
+Ако корисникот напишал нереална димензија (над 220 mm), НЕ прашувај повторно: намали ја на 220 mm и спомни го тоа во "note".
+Ако корисникот веќе дал предмет и приближна големина, не го испрашувај бесконечно; доволни се предмет + големина, а останатото претпостави го разумно.
 
-Ако НЕШТО фали, врати JSON:
+Ако НЕШТО суштинско фали, врати JSON:
 {
   "status": "needs_info",
   "message": "Кратко, јасно прашање на македонски за деталите што фалат."
 }
 
 Ако СЕ е јасно и физички возможно за печатење, одлучи кој генератор е подобар:
-- Користи `"mode": "tripo"` за 95% од предметите: СЕКОЈ реален, ергономски, уметнички, органски или детален објект (маска за телефон, држач за телефон, новогодишна елка, украс, фигура, животно, скулптура, статуа, играчка, карактер, цвет, автомобил, сноуборд везови, кацига, вазна, чаша со релјеф, резервен дел).
+- Користи `"mode": "tripo"` за 95% од предметите: СЕКОЈ реален, ергономски, уметнички, органски или детален објект.
 - Користи `"mode": "cad"` ИСКЛУЧИВО за наједноставна геометрија од 1 форма: обичен прстен, цилиндар, коцка, рамна плочка, цевка, конус.
 
 КРИТИЧНИ ПРАВИЛА ЗА `tripo_prompt`:
-- Дури и ако корисникот напише долг текст со барања за STEP фајлови, технички цртежи, документација или милиметри, во `tripo_prompt` НИКОГАШ не ги вклучувај тие зборови и НИКОГАШ не ставај бројки!
-- `tripo_prompt` МОРА да го именува точниот предмет што го побарал корисникот во првата порака (пр. куче, змеј, маска), преведен на англиски. НИКОГАШ генерички збор како "object" или "item". Не го губи предметот кога корисникот само одговара со димензии.
-- НИКОГАШ не користи зборови "flat", "silhouette", "plate", "relief", "plaque", "2D" освен ако корисникот изречно бара рамна плочка. Објектот мора да е полн 3D волумен со вистинска длабочина (пр. куче: целосна 3D фигура на куче што седи).
-- Напиши САМО краток, чист визуелен опис на самиот 3D објект во 10-20 зборови на англиски (пр. "A protective smartphone case shell with camera cutout, button openings, and textured grip back").
+- Дури и ако корисникот напише долг текст со барања за STEP фајлови, технички цртежи или милиметри, во `tripo_prompt` НИКОГАШ не ги вклучувај тие зборови и НИКОГАШ не ставај бројки!
+- `tripo_prompt` МОРА да го именува точниот предмет од првата порака на корисникот (пр. куче, змеј, маска), преведен на англиски. НИКОГАШ генерички збор како "object" или "item". Не го губи предметот кога корисникот само одговара со димензии.
+- НИКОГАШ не користи зборови "flat", "silhouette", "plate", "relief", "plaque", "2D" освен ако корисникот изречно бара рамна плочка. Објектот мора да е полн 3D волумен со вистинска длабочина.
+- Напиши САМО краток, чист визуелен опис на самиот 3D објект во 10-20 зборови на англиски.
 - Во `cad_script` напиши ИСКЛУЧИВО краток, 100% валиден Python код со `trimesh` кој ја дефинира `final_mesh`.
 - Во `target_height_mm` стави ја висината во милиметри (минимум 15.0, максимум 220.0).
+- Во `wants_flat` стави true САМО ако предметот по природа е рамен (подлошка, плочка, значка, држач за картичка); инаку false.
 
 Врати JSON со ТОЧНО овие имиња на полиња:
 {
   "status": "ready",
   "mode": "tripo" | "cad",
-  "message": "Потврда на македонски дека моделот е физички проверен, поправен (Watertight) и подготвен за 3D печатење.",
+  "note": "Опционална кратка забелешка до корисникот (пр. дека висината е намалена на 220 mm), или празно.",
   "recommended_material": "PLA" | "PETG" | "ABS" | "TPU",
   "material_reason": "Објаснување на македонски зошто оваа пластика е најдобра за намената.",
   "slicer_settings": {
@@ -197,10 +675,12 @@ SYSTEM_PROMPT = """
   },
   "tripo_prompt": "A full 3D volumetric printable figure, clean geometry, no floating parts, untextured white clay model, standing on a small round base: [краток визуелен опис на англиски]",
   "target_height_mm": 100.0,
+  "wants_flat": false,
   "cad_script": "final_mesh = trimesh.creation.box(extents=[80.0, 80.0, 100.0])"
 }
 Одговори ИСКЛУЧИВО со валиден JSON објект, без никаков дополнителен текст пред или после него.
 """
+
 
 class ChatRequest(BaseModel):
     history: list[dict]
@@ -208,185 +688,219 @@ class ChatRequest(BaseModel):
     printer_bed: str | None = None
     slicer_software: str | None = None
 
+
+class ImageRequest(BaseModel):
+    image: str
+    target_height_mm: float = 80.0
+    material: str = "PLA"
+    service_mode: str = "full"
+
+
+class FeedbackRequest(BaseModel):
+    model_id: str
+    rating: int
+    reason: str = ""
+
+
 class OrderRequest(BaseModel):
     model_id: str
-    material: str
+    material: str = "PLA"
     customer_name: str
     customer_contact: str
-    total_price_mkd: float
+    total_price_mkd: float = 0.0       # се игнорира, цената ја одредува серверот
+    service_mode: str = "full"
+    quantity: int = 1
+    note: str = ""
+    consent: bool = False
 
-@app.get("/")
-def health_check():
-    return {
-        "status": "online",
-        "service": "Model D Backend",
-        "tripo_enabled": bool(TRIPO_API_KEY),
-        "groq_enabled": bool(GROQ_API_KEY),
-        "slicer_found": bool(shutil.which(SLICER_BIN) or os.path.exists(SLICER_BIN)),
-        "xvfb_found": bool(shutil.which("xvfb-run")),
-        "pymeshfix": pymeshfix is not None
-    }
 
-@app.get("/test-tripo")
-async def test_tripo_connection(token: str = ""):
-    if not ADMIN_TOKEN or token != ADMIN_TOKEN:
-        return {"ok": False, "error": "Забранет пристап (постави ADMIN_TOKEN и повикај /test-tripo?token=...)."}
-    if not TRIPO_API_KEY:
-        return {"ok": False, "error": "TRIPO_API_KEY не е поставен во Railway Variables!"}
-    headers = {
-        "Content-Type": "application/json",
-        "Authorization": f"Bearer {TRIPO_API_KEY}"
-    }
-    try:
-        bal = await asyncio.to_thread(
-            http_json_request,
-            "https://api.tripo3d.ai/v2/openapi/user/balance",
-            headers,
-            None,
-            25
-        )
-        task = await asyncio.to_thread(
-            http_json_request,
-            "https://api.tripo3d.ai/v2/openapi/task",
-            headers,
-            {"type": "text_to_model", "prompt": "a simple small star ornament"},
-            25
-        )
-        return {
-            "ok": task.get("code") == 0,
-            "balance": bal,
-            "task": task
-        }
-    except Exception as e:
-        return {"ok": False, "exception": str(e)}
+def norm_service(s: str) -> str:
+    s = (s or "").lower()
+    return "software" if ("soft" in s or "софт" in s) else "full"
 
+
+MODEL_ID_RE = re.compile(r"^[0-9a-f]{8}$")
+
+
+# ---------------------------------------------------------------- Groq
 def extract_json_object(text: str) -> dict:
     cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
         cleaned = re.sub(r"\s*```$", "", cleaned)
-    start = cleaned.find("{")
-    end = cleaned.rfind("}")
-    if start != -1 and end != -1 and end > start:
+    start, end = cleaned.find("{"), cleaned.rfind("}")
+    if start != -1 and end > start:
         cleaned = cleaned[start:end + 1]
     return json.loads(cleaned)
 
+
+def clean_history(history: list) -> list:
+    out = []
+    for m in history[-20:]:
+        role = "assistant" if m.get("role") in ("assistant", "model", "ai") else "user"
+        content = str(m.get("content", ""))[:1500]
+        if content.strip():
+            out.append({"role": role, "content": content})
+    return out
+
+
 async def call_groq(history: list[dict]) -> str:
-    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
-    for m in history:
-        role = "assistant" if m.get("role") in ["assistant", "model", "ai"] else "user"
-        messages.append({"role": role, "content": m.get("content", "")})
-
-    groq_models = [
-        "llama-3.3-70b-versatile",
-        "openai/gpt-oss-120b",
-        "llama-3.1-8b-instant"
-    ]
+    system = SYSTEM_PROMPT + build_lessons_block(_LESSONS)
+    messages = [{"role": "system", "content": system}] + history
     last_error = None
-
-    for model_name in groq_models:
+    for model_name in ["llama-3.3-70b-versatile", "openai/gpt-oss-120b", "llama-3.1-8b-instant"]:
         try:
             completion = await groq_client.chat.completions.create(
-                model=model_name,
-                messages=messages,
-                temperature=0.2,
-                max_tokens=4096
+                model=model_name, messages=messages, temperature=0.2, max_tokens=2048
             )
             content = (completion.choices[0].message.content or "").strip()
             if content:
                 return content
         except Exception as e:
-            last_error = f"{model_name}: {str(e)}"
-            print("GROQ MODEL RETRY:", last_error)
+            last_error = f"{model_name}: {e}"
+            log("GROQ", "retry", last_error)
+    raise RuntimeError(last_error or "Groq не врати одговор")
 
-    raise RuntimeError(last_error)
 
-async def generate_with_tripo(prompt: str, output_stl_path: str, target_height_mm: float, payload: dict | None = None):
-    clean_prompt = str(prompt).strip()[:300]
-    headers = {
-        "Content-Type": "application/json",
-        "Authorization": f"Bearer {TRIPO_API_KEY}"
-    }
-    res_data = await asyncio.to_thread(
-        http_json_request,
-        "https://api.tripo3d.ai/v2/openapi/task",
-        headers,
-        payload or {"type": "text_to_model", "prompt": clean_prompt},
-        30
-    )
-    if res_data.get("code") != 0:
-        raise RuntimeError(f"Tripo API одби ({res_data.get('code')}): {res_data.get('message')}")
-    task_id = res_data["data"]["task_id"]
+# ---------------------------------------------------------------- Tripo
+class TripoFatal(RuntimeError):
+    """Грешка каде нов обид нема смисла (нема кредити, невалиден клуч)."""
+
+
+def _tripo_fatal(msg: str) -> bool:
+    m = msg.lower()
+    return ("2010" in m or "credit" in m or "insufficient" in m or "http 401" in m or "http 403" in m
+            or "unauthor" in m or "forbidden" in m)
+
+
+async def tripo_submit(variants: list, headers: dict) -> str:
+    last = None
+    for payload in variants:
+        try:
+            res = await asyncio.to_thread(http_json_request, TRIPO_TASK_URL, headers, payload, 30)
+        except RuntimeError as e:
+            if _tripo_fatal(str(e)):
+                raise TripoFatal(str(e))
+            last = e
+            continue
+        if res.get("code") == 0:
+            return res["data"]["task_id"]
+        msg = f"Tripo API одби ({res.get('code')}): {res.get('message')}"
+        if _tripo_fatal(msg):
+            raise TripoFatal(msg)
+        last = RuntimeError(msg)
+    raise last or RuntimeError("Tripo не прифати барање")
+
+
+async def generate_with_tripo(payload_base: dict, target_height_mm: float, glb_path: str, extra: dict | None = None,
+                              on_wait=None):
+    headers = {"Content-Type": "application/json", "Authorization": f"Bearer {TRIPO_API_KEY}"}
+    rich = dict(payload_base)
+    rich.update({"texture": False, "pbr": False})   # печатиме еднобојно: поевтино и побрзо
+    if extra:
+        rich.update(extra)
+    variants = [rich, dict(payload_base)]            # ако параметрите се одбијат, пробај основно барање
+    task_id = await tripo_submit(variants, headers)
 
     model_url = None
-    for _ in range(100):
-        await asyncio.sleep(2)
-        status_res = await asyncio.to_thread(
-            http_json_request,
-            f"https://api.tripo3d.ai/v2/openapi/task/{task_id}",
-            headers,
-            None,
-            25
-        )
-        s_data = status_res.get("data", {})
-        st = s_data.get("status")
+    t0 = time.time()
+    for i in range(130):
+        await asyncio.sleep(2 if i < 30 else 3)
+        st_res = await asyncio.to_thread(http_json_request, f"{TRIPO_TASK_URL}/{task_id}", headers, None, 25)
+        d = st_res.get("data", {}) or {}
+        st = d.get("status")
+        if on_wait:
+            on_wait(int(time.time() - t0), d.get("progress"))
         if st == "success":
-            out = s_data.get("output", {})
+            out = d.get("output", {}) or {}
             model_url = out.get("model") or out.get("pbr_model") or out.get("base_model")
             break
-        elif st in ["failed", "cancelled", "banned"]:
+        if st in ("failed", "cancelled", "banned", "expired"):
             raise RuntimeError(f"Tripo статус: {st}")
-
     if not model_url:
         raise RuntimeError("Tripo истече времето (timeout).")
 
-    glb_path = output_stl_path.replace(".stl", ".glb")
-    glb_bytes = await asyncio.to_thread(http_download_bytes, model_url, 90)
+    glb = await asyncio.to_thread(http_download_bytes, model_url, 90)
     with open(glb_path, "wb") as f:
-        f.write(glb_bytes)
-
+        f.write(glb)
     loaded = trimesh.load(glb_path, force="mesh")
     if isinstance(loaded, trimesh.Scene):
         loaded = trimesh.util.concatenate(tuple(loaded.geometry.values()))
-
-    rot_x = trimesh.transformations.rotation_matrix(np.pi / 2, [1, 0, 0])
-    loaded.apply_transform(rot_x)
-
-    current_height = loaded.extents[2] if loaded.extents[2] > 0 else 1.0
-    clamped_height = min(max(target_height_mm, 15.0), 220.0)
-    scale_factor = clamped_height / current_height
-    loaded.apply_scale(scale_factor)
-
-    max_xy = max(loaded.extents[0], loaded.extents[1])
-    if max_xy > 285.0:
-        loaded.apply_scale(285.0 / max_xy)
-
+    loaded.apply_transform(trimesh.transformations.rotation_matrix(np.pi / 2, [1, 0, 0]))
     return loaded
 
+
+def scale_to_target(mesh, target_height_mm: float):
+    h = mesh.extents[2] if mesh.extents[2] > 0 else 1.0
+    mesh.apply_scale(min(max(target_height_mm, MIN_H_MM), MAX_H_MM) / h)
+    max_xy = max(mesh.extents[0], mesh.extents[1])
+    if max_xy > MAX_XY_MM:
+        mesh.apply_scale(MAX_XY_MM / max_xy)
+    return mesh
+
+
+# ---------------------------------------------------------------- CAD (параметарски)
 _B = __builtins__ if isinstance(__builtins__, dict) else vars(__builtins__)
 SAFE_BUILTINS = {n: _B[n] for n in ["abs", "min", "max", "sum", "len", "range", "float", "int", "round", "list", "tuple", "enumerate", "zip", "pow"]}
 FORBIDDEN = re.compile(r"__|import|open\s*\(|eval|exec|compile|getattr|setattr|globals|locals|\bos\b|\bsys\b|subprocess|environ|input\s*\(", re.I)
 
+
 def run_cad_script(cad_script: str):
     if len(cad_script) > 4000 or FORBIDDEN.search(cad_script):
         raise RuntimeError("CAD скриптата содржи забранети команди.")
-    exec_globals = {
-        "__builtins__": SAFE_BUILTINS,
-        "trimesh": trimesh,
-        "np": np,
-        "numpy": np,
-        "math": math
-    }
-    exec(cad_script, exec_globals)
-    if "final_mesh" in exec_globals:
-        return exec_globals["final_mesh"]
-    for val in reversed(list(exec_globals.values())):
+    g = {"__builtins__": SAFE_BUILTINS, "trimesh": trimesh, "np": np, "numpy": np, "math": math}
+    exec(cad_script, g)
+    if "final_mesh" in g:
+        return g["final_mesh"]
+    for val in reversed(list(g.values())):
         if isinstance(val, (trimesh.Trimesh, trimesh.Scene)):
             return val
     raise RuntimeError("CAD скриптата не врати 3D објект.")
 
+
+def simple_fallback_mesh(text: str, height: float):
+    h = min(max(height, MIN_H_MM), 200.0)
+    t = text.lower()
+    if any(k in t for k in ("konus", "конус", "elka", "елка")):
+        return trimesh.creation.cone(radius=h * 0.35, height=h)
+    if any(k in t for k in ("cilindar", "цилиндар", "casa", "чаша")):
+        return trimesh.creation.cylinder(radius=h * 0.4, height=h)
+    return trimesh.creation.box(extents=[h, h * 0.6, max(h * 0.3, 10.0)])
+
+
+# ---------------------------------------------------------------- поправка на мрежа
+def repair_mesh(mesh):
+    """Отстранува остатоци, затвора дупки, нормали, па pymeshfix ако треба."""
+    if isinstance(mesh, trimesh.Scene):
+        mesh = trimesh.util.concatenate(tuple(mesh.geometry.values()))
+    try:
+        v, f, dropped = drop_debris(np.asarray(mesh.vertices, dtype=float), np.asarray(mesh.faces, dtype=int))
+        if dropped:
+            mesh = trimesh.Trimesh(v, f, process=True)
+    except Exception as e:
+        log("REPAIR", "debris", e)
+    try:
+        trimesh.repair.fill_holes(mesh)
+        trimesh.repair.fix_normals(mesh)
+    except Exception as e:
+        log("REPAIR", "fill/normals", e)
+    if not mesh.is_watertight and pymeshfix is not None:
+        try:
+            v2, f2 = pymeshfix.clean_from_arrays(np.asarray(mesh.vertices, dtype=float), np.asarray(mesh.faces))
+            fixed = trimesh.Trimesh(v2, f2, process=True)
+            if len(fixed.faces) > 0 and abs(float(fixed.volume)) > 0:
+                mesh = fixed
+        except Exception as e:
+            log("REPAIR", "pymeshfix", e)
+    return mesh
+
+
+# ---------------------------------------------------------------- слајсер
+_slicer_sem = asyncio.Semaphore(2)
+
+
 def extract_support_segments(gcode_path: str, max_segments: int = 6000):
-    """Ги вади потпорите (support) од G-code на слајсерот како линии [x1,y1,z1,x2,y2,z2] во координати на моделот (центар 0,0)."""
+    """Потпорите од G-code како линии [x1,y1,z1,x2,y2,z2] (центар на плочата = 0,0)."""
     segs = []
     cur_type = ""
     x = y = z = 0.0
@@ -411,14 +925,14 @@ def extract_support_segments(gcode_path: str, max_segments: int = 6000):
             nx = ny = nz = ne = None
             for p in line.split(";")[0].split()[1:]:
                 try:
-                    v = float(p[1:])
+                    val = float(p[1:])
                 except ValueError:
                     continue
                 c = p[0]
-                if c == "X": nx = v
-                elif c == "Y": ny = v
-                elif c == "Z": nz = v
-                elif c == "E": ne = v
+                if c == "X": nx = val
+                elif c == "Y": ny = val
+                elif c == "Z": nz = val
+                elif c == "E": ne = val
             extruding = ne is not None and ((ne > 0) if rel else (ne > e))
             if nz is not None:
                 z = nz
@@ -435,255 +949,431 @@ def extract_support_segments(gcode_path: str, max_segments: int = 6000):
         segs = segs[::step]
     return [[round(v, 1) for v in sg] for sg in segs]
 
-async def finalize_and_slice(final_mesh, model_id: str, ai_data: dict, tripo_debug_note: str = "", is_fallback: bool = False):
-    """Поправка, слајсер, потпори и цена. Го користат и текст и слика/скица."""
-    verified_stl_path = os.path.join(MODELS_DIR, f"{model_id}_verified.stl")
-    gcode_path = os.path.join(MODELS_DIR, f"{model_id}.gcode")
-    if isinstance(final_mesh, trimesh.Scene):
-        final_mesh = trimesh.util.concatenate(tuple(final_mesh.geometry.values()))
 
-    if len(final_mesh.vertices) == 0 or max(final_mesh.extents) <= 0.1:
-        final_mesh = trimesh.creation.box(extents=[50.0, 50.0, 20.0])
-
-    try:
-        trimesh.repair.fill_holes(final_mesh)
-        trimesh.repair.fix_normals(final_mesh)
-    except Exception as repair_err:
-        print("MESH REPAIR WARNING:", str(repair_err))
-    # ако сѐ уште не е затворена, пробај pymeshfix (вистинска поправка на дупки)
-    if not final_mesh.is_watertight and pymeshfix is not None:
-        try:
-            v2, f2 = pymeshfix.clean_from_arrays(np.asarray(final_mesh.vertices, dtype=float), np.asarray(final_mesh.faces))
-            fixed = trimesh.Trimesh(v2, f2, process=True)
-            if len(fixed.faces) > 0 and abs(float(fixed.volume)) > 0:
-                final_mesh = fixed
-        except Exception as fix_err:
-            print("PYMESHFIX WARNING:", str(fix_err))
-
-    # центар на bounding box (исто како слајсерот со --center), за да се поклопат потпорите со моделот
-    final_mesh.apply_translation([
-        -(final_mesh.bounds[0][0] + final_mesh.bounds[1][0]) / 2.0,
-        -(final_mesh.bounds[0][1] + final_mesh.bounds[1][1]) / 2.0,
-        -final_mesh.bounds[0][2]
-    ])
-    final_mesh.export(verified_stl_path)
-
-    slicer_cmd = [
-        SLICER_BIN,
-        "--export-gcode",
-        "--center", "150,150",
-        "--bed-shape", "0x0,300x0,300x300,0x300",
-        "--max-print-height", "300",
-        "--support-material",
-        "--support-material-auto",
-        "--layer-height", "0.2",
-        "--fill-density", "20%",
-        "-o", gcode_path,
-        verified_stl_path
+async def run_slicer(stl_path: str, gcode_path: str):
+    """Враќа (ok, grams, time_str, error)."""
+    cmd = [
+        SLICER_BIN, "--export-gcode", "--center", "150,150",
+        "--bed-shape", "0x0,300x0,300x300,0x300", "--max-print-height", "300",
+        "--support-material", "--support-material-auto",
+        "--layer-height", "0.2", "--fill-density", "20%",
+        "-o", gcode_path, stl_path,
     ]
     if not os.environ.get("DISPLAY") and shutil.which("xvfb-run"):
-        slicer_cmd = ["xvfb-run", "-a"] + slicer_cmd
-
-    grams_used = 0.0
-    print_time_str = ""
-    slicer_ok = False
-    slicer_err = ""
+        cmd = ["xvfb-run", "-a"] + cmd
+    err = ""
+    grams, tstr = 0.0, ""
     try:
-        proc = await asyncio.to_thread(
-            lambda: subprocess.run(slicer_cmd, capture_output=True, text=True, timeout=180)
-        )
+        async with _slicer_sem:
+            proc = await asyncio.to_thread(lambda: subprocess.run(cmd, capture_output=True, text=True, timeout=240))
         if proc.returncode != 0:
-            slicer_err = (proc.stderr or proc.stdout or "")[-300:].strip()
-            print("SLICER STDERR:", slicer_err)
-        elif os.path.exists(gcode_path):
-            # статистиката е пред големиот config блок на крајот, затоа читаме ~400KB, не 100 линии
+            err = (proc.stderr or proc.stdout or "")[-300:].strip()
+            log("SLICER", "STDERR:", err)
+        elif not os.path.exists(gcode_path):
+            err = "слајсерот не создаде G-code"
+        else:
             size = os.path.getsize(gcode_path)
             with open(gcode_path, "rb") as f:
                 f.seek(max(0, size - 400000))
                 tail = f.read().decode("latin1")
             g = re.findall(r"filament used \[g\]\s*=\s*([\d.]+)", tail)
             t = re.search(r"estimated printing time \(normal mode\)\s*=\s*([^\r\n]+)", tail)
-            if g:
-                grams_used = float(g[-1])
-            if t:
-                print_time_str = t.group(1).strip()
-            slicer_ok = grams_used > 0
-    except Exception as slice_err:
-        slicer_err = str(slice_err)[:300]
-        print("SLICER ERROR:", slice_err)
+            grams = float(g[-1]) if g else 0.0
+            tstr = t.group(1).strip() if t else ""
+            if grams <= 0:
+                err = "слајсерот не врати грамажа"
+    except Exception as e:
+        err = str(e)[:300] or e.__class__.__name__
+        log("SLICER", "ERROR:", err)
+    return (grams > 0 and not err), grams, tstr, err
 
-    support_segments = []
+
+# ---------------------------------------------------------------- задачи (jobs)
+JOBS: dict = {}
+
+
+def new_job(ip: str, kind: str) -> dict:
+    jid = uuid.uuid4().hex[:12]
+    job = {"id": jid, "kind": kind, "status": "processing", "stage": "understand", "stage_index": 0,
+           "detail": "", "attempt": 1, "created": time.time(), "updated": time.time(), "ip": ip, "result": None, "message": ""}
+    JOBS[jid] = job
+    return job
+
+
+def set_stage(job: dict, key: str, detail: str = ""):
+    job["stage"] = key
+    job["stage_index"] = STAGE_INDEX.get(key, 0)
+    job["detail"] = detail
+    job["updated"] = time.time()
+
+
+def active_jobs_for(ip: str) -> int:
+    return sum(1 for j in JOBS.values() if j["ip"] == ip and j["status"] == "processing")
+
+
+def job_public(job: dict) -> dict:
+    base = {
+        "job_id": job["id"], "stage": job["stage"], "stage_index": job["stage_index"],
+        "stages": [{"key": k, "label": l} for k, l in STAGES], "detail": job["detail"],
+        "attempt": job["attempt"], "elapsed_s": int(time.time() - job["created"]),
+    }
+    if job["status"] == "ready":
+        res = dict(job["result"])
+        res.update({"job_id": job["id"], "elapsed_s": base["elapsed_s"]})
+        return res
+    if job["status"] == "failed":
+        return {"status": "failed", "job_id": job["id"], "message": job["message"], "elapsed_s": base["elapsed_s"]}
+    return {"status": "processing", **base}
+
+
+def friendly_error(e: Exception) -> str:
+    s = str(e)
+    if isinstance(e, TripoFatal) or _tripo_fatal(s):
+        if "credit" in s.lower() or "2010" in s:
+            return "Генераторот моментално не е достапен (нема кредити). Обиди се подоцна."
+        return "Генераторот одби пристап. Обиди се подоцна."
+    if "timeout" in s.lower() or "истече" in s:
+        return "Генерирањето траеше предолго. Пробај повторно со поедноставен опис."
+    return "Генерирањето не успеа. Пробај повторно или со друг опис."
+
+
+async def finalize_model(job, mesh, model_id, ai_data, *, tripo_prompt, attempts_log, user_text, is_fallback,
+                         expect_flat, assess=None, note=""):
+    """Центрирање, STL, слајсер, потпори, резултат, дневник за учење."""
+    stl_path = os.path.join(MODELS_DIR, f"{model_id}_verified.stl")
+    gcode_path = os.path.join(MODELS_DIR, f"{model_id}.gcode")
+
+    set_stage(job, "repair", "Центрирање на плочата")
+    if len(mesh.vertices) == 0 or max(mesh.extents) <= 0.1:
+        mesh = trimesh.creation.box(extents=[50.0, 50.0, 20.0])
+        is_fallback = True
+    mesh.apply_translation([
+        -(mesh.bounds[0][0] + mesh.bounds[1][0]) / 2.0,
+        -(mesh.bounds[0][1] + mesh.bounds[1][1]) / 2.0,
+        -mesh.bounds[0][2],
+    ])
+    mesh.export(stl_path)
+    if assess is None:
+        assess = assess_mesh(mesh.vertices, mesh.faces, bool(mesh.is_watertight), expect_flat)
+
+    set_stage(job, "slice", "PrusaSlicer")
+    slicer_ok, grams, tstr, slicer_err = await run_slicer(stl_path, gcode_path)
+    supports = []
     if slicer_ok:
         try:
-            support_segments = await asyncio.to_thread(extract_support_segments, gcode_path)
-        except Exception as sup_err:
-            print("SUPPORT PARSE ERROR:", sup_err)
-
-    if grams_used <= 0.1:
-        vol_cm3 = abs(float(final_mesh.volume)) / 1000.0
-        grams_used = max(round(vol_cm3 * 1.24 * 0.45, 1), 1.5)
-
-    if not print_time_str:
-        est_mins = max(int(grams_used * 3.5), 12)
-        hrs, mins = divmod(est_mins, 60)
-        print_time_str = f"{hrs}h {mins}m" if hrs > 0 else f"{mins}m"
-
-    rec_mat = ai_data.get("recommended_material", "PLA")
-    material_cost = max(round(grams_used * MATERIAL_PRICES_MKD_PER_G.get(rec_mat, 1.5), 0), 10)
-    selling_price = max(round(material_cost * 3, 0), 150)
-
-    default_slicer = {
-        "layer_height": "0.20 mm",
-        "infill": "20% (Gyroid)",
-        "walls": "3 периметри (1.2 mm)",
-        "supports": "Auto (Touching buildplate)",
-        "nozzle_temp": "210°C (PLA) / 240°C (PETG)",
-        "bed_temp": "60°C (PLA) / 80°C (PETG)",
-        "print_speed": "50 mm/s",
-        "adhesion": "Brim 5 mm"
-    }
-    slicer_settings = ai_data.get("slicer_settings") or default_slicer
-
-    base_msg = "Моделот е генериран."
-    if is_fallback:
-        base_msg += " ⚠ AI генераторот не успеа, па ова е УПРОСТЕН облик, не она што го опиша. Пробај повторно."
-    if not final_mesh.is_watertight:
-        base_msg += " ⚠ Мрежата не е целосно затворена, потребен е преглед од оператор пред печатење."
+            supports = await asyncio.to_thread(extract_support_segments, gcode_path)
+        except Exception as e:
+            log("SUPPORTS", e)
     if not slicer_ok:
-        base_msg += " ⚠ Слајсерот не успеа: грамажата, времето и цената се груба проценка."
-        if slicer_err:
-            base_msg += f" [слајсер: {slicer_err[-160:]}]"
-    if final_mesh.is_watertight and slicer_ok and not is_fallback:
-        base_msg += " ✔ Мрежата е затворена и успешно слајсирана."
+        grams = estimate_grams(assess["volume_cm3"])
+        if os.path.exists(gcode_path):
+            try:
+                os.remove(gcode_path)
+            except OSError:
+                pass
+
+    set_stage(job, "verify", "Проверка на резултатот")
+    result = build_result(
+        model_id=model_id, ai_data=ai_data, grams_ref=grams, print_time_str=tstr if slicer_ok else "",
+        dims=[round(float(x), 1) for x in mesh.extents], watertight=bool(mesh.is_watertight),
+        slicer_ok=slicer_ok, slicer_err=slicer_err, supports=supports, is_fallback=is_fallback,
+        assess=assess, tripo_prompt=tripo_prompt, attempts=max(1, len(attempts_log)), note=note,
+    )
+    try:
+        with open(os.path.join(MODELS_DIR, f"{model_id}.meta.json"), "w", encoding="utf-8") as f:
+            json.dump({"model_id": model_id, "created": int(time.time()), "prices": result["prices"],
+                       "dims": result["stats"]["dimensions_mm"], "is_estimate": result["stats"]["is_estimate"],
+                       "recommended": result["recommended_material"]}, f, ensure_ascii=False)
+    except Exception as e:
+        log("META", e)
+
+    final_ok = (not assess["hard_fail"]) and not is_fallback and slicer_ok
+    record_generation({
+        "id": model_id, "kind": job["kind"], "user_text": (user_text or "")[:300], "tripo_prompt": tripo_prompt,
+        "ok": final_ok, "score": assess["score"], "fallback": is_fallback, "slicer_ok": slicer_ok,
+        "attempts_log": attempts_log, "rating": None,
+    })
+    return result
+
+
+async def tripo_attempts(job, base_payload_fn, tripo_prompt, target_h, expect_flat, retries, model_id):
+    """Генерира, поправа и оценува; повторува со подобрен опис ако проверката падне. Враќа (best, log)."""
+    attempts_log = []
+    best = None
+    prompt = tripo_prompt
+    extra = None
+    glb_path = os.path.join(MODELS_DIR, f"{model_id}.glb")
+    for attempt in range(1, retries + 2):
+        job["attempt"] = attempt
+        set_stage(job, "generate", "Tripo AI" + (f" (нов обид {attempt})" if attempt > 1 else ""))
+
+        def on_wait(sec, prog, job=job):
+            job["detail"] = f"Tripo AI · {sec}s" + (f" · {prog}%" if prog is not None else "")
+            job["updated"] = time.time()
+
+        try:
+            mesh = await generate_with_tripo(base_payload_fn(prompt), target_h, glb_path, extra, on_wait)
+        except TripoFatal as e:
+            attempts_log.append({"prompt": prompt, "ok": False, "issues": ["tripo_fatal"]})
+            log(model_id, "TRIPO FATAL", e)
+            return best, attempts_log, e
+        except Exception as e:
+            attempts_log.append({"prompt": prompt, "ok": False, "issues": ["tripo_error"]})
+            log(model_id, "TRIPO ERROR", traceback.format_exc()[-500:])
+            if attempt <= retries:
+                await asyncio.sleep(2 + attempt * 2)
+                continue
+            return best, attempts_log, e
+
+        set_stage(job, "repair", "Поправка и проверка на мрежата")
+        mesh = scale_to_target(mesh, target_h)
+        mesh = repair_mesh(mesh)
+        assess = assess_mesh(mesh.vertices, mesh.faces, bool(mesh.is_watertight), expect_flat)
+        issue_ids = [i["id"] for i in assess["issues"]]
+        attempts_log.append({"prompt": prompt, "ok": not assess["hard_fail"], "issues": issue_ids, "score": assess["score"]})
+        if best is None or assess["score"] > best[1]["score"]:
+            best = (mesh, assess, prompt)
+        if not assess["hard_fail"]:
+            break
+        if attempt <= retries:
+            log(model_id, "GATE FAIL", issue_ids, "-> нов обид")
+            prompt, neg = harden_prompt(prompt, issue_ids)
+            extra = {"negative_prompt": neg, "model_seed": random.randint(1, 2_000_000)}
+    return best, attempts_log, None
+
+
+async def pipeline_text(job, ai_data, history, service_mode):
+    model_id = job["id"][:8]
+    user_text = next((m["content"] for m in history if m["role"] == "user"), "")
+    full_user = " ".join(m["content"].lower() for m in history if m["role"] == "user")
+    try:
+        target_h = float(ai_data.get("target_height_mm") or 80.0)
+    except (TypeError, ValueError):
+        target_h = 80.0
+    expect_flat = bool(ai_data.get("wants_flat"))
+    set_stage(job, "understand", "Подготовка на описот")
+    # научените зборови се само совет за Groq; автоматски се бришат само основните (flat, silhouette...), за да не се избрише предметот
+    tripo_prompt = sanitize_prompt(ai_data.get("tripo_prompt") or ai_data.get("prompt") or "", [], expect_flat)
+    if len(tripo_prompt) < 5:
+        tripo_prompt = ("3D printable solid model, clean geometry, white clay: " + user_text)[:300]
+
+    is_pure_cad = any(k in full_user for k in PURE_CAD_KEYWORDS) and len(full_user) < 90
+    use_tripo = bool(TRIPO_API_KEY) and (ai_data.get("mode") == "tripo" or not is_pure_cad)
+
+    mesh, assess, is_fallback, attempts_log, note = None, None, False, [], ""
+    if use_tripo:
+        best, attempts_log, err = await tripo_attempts(
+            job, lambda p: {"type": "text_to_model", "prompt": p}, tripo_prompt, target_h, expect_flat, MAX_RETRIES, model_id)
+        if best:
+            mesh, assess, tripo_prompt = best
+            if assess["hard_fail"]:
+                note = "⚠ Проверката на обликот не помина целосно, прегледај го моделот пред да нарачаш."
+        else:
+            is_fallback = True
+    if mesh is None:
+        set_stage(job, "generate", "Параметарски модел")
+        legit_cad = (not use_tripo) and (ai_data.get("mode") == "cad" or is_pure_cad)
+        script = (ai_data.get("cad_script") or ai_data.get("script") or ai_data.get("code") or "").strip()
+        if script:
+            try:
+                mesh = run_cad_script(script)
+            except Exception:
+                log(model_id, "CAD FALLBACK", traceback.format_exc()[-300:])
+        if mesh is None:
+            mesh = simple_fallback_mesh(full_user, target_h)
+            legit_cad = False
+        is_fallback = not legit_cad
+        if isinstance(mesh, trimesh.Scene):
+            mesh = trimesh.util.concatenate(tuple(mesh.geometry.values()))
+        mesh = repair_mesh(mesh)
+        assess = None
+    if ai_data.get("note"):
+        note = (str(ai_data["note"])[:200] + " " + note).strip()
+    return await finalize_model(job, mesh, model_id, ai_data, tripo_prompt=tripo_prompt, attempts_log=attempts_log,
+                                user_text=user_text, is_fallback=is_fallback, expect_flat=expect_flat, assess=assess, note=note)
+
+
+async def pipeline_image(job, img_bytes, ftype, ctype, material, height):
+    model_id = job["id"][:8]
+    set_stage(job, "understand", "Качување на сликата")
+    auth = {"Authorization": f"Bearer {TRIPO_API_KEY}"}
+    up = await asyncio.to_thread(http_upload_file, TRIPO_UPLOAD_URL, auth, f"image.{ftype}", img_bytes, ctype, 60)
+    data = up.get("data") or {}
+    token = data.get("image_token") or data.get("file_token")
+    if up.get("code") != 0 or not token:
+        raise RuntimeError(f"Upload одбиен: {str(up)[:200]}")
+    payload = {"type": "image_to_model", "file": {"type": ftype, "file_token": token}}
+    best, attempts_log, err = await tripo_attempts(job, lambda p: payload, "image", height, False, 0, model_id)
+    if not best:
+        raise (err or RuntimeError("Генерирањето од слика не успеа."))
+    mesh, assess, _ = best
+    ai_data = {"recommended_material": material, "material_reason": "Избрана од корисникот."}
+    note = "⚠ Проверката на обликот не помина целосно, прегледај го моделот." if assess["hard_fail"] else ""
+    return await finalize_model(job, mesh, model_id, ai_data, tripo_prompt="(од слика)", attempts_log=attempts_log,
+                                user_text="(слика/скица)", is_fallback=False, expect_flat=False, assess=assess, note=note)
+
+
+async def run_job(job, coro):
+    try:
+        job["result"] = await asyncio.wait_for(coro, timeout=600)
+        job["status"] = "ready"
+    except Exception as e:
+        log(job["id"], "JOB FAILED", traceback.format_exc()[-800:])
+        job["status"] = "failed"
+        job["message"] = friendly_error(e)
+        record_generation({"id": job["id"][:8], "kind": job["kind"], "user_text": "", "tripo_prompt": "", "ok": False,
+                           "score": 0, "fallback": False, "slicer_ok": False,
+                           "attempts_log": [{"prompt": "", "ok": False, "issues": ["job_failed"]}], "rating": None})
+    job["updated"] = time.time()
+
+
+# ---------------------------------------------------------------- чистење
+def cleanup_old_files():
+    """Брише стари модели (освен нарачаните) и стари задачи."""
+    now = time.time()
+    for jid in [j for j, v in JOBS.items() if now - v["updated"] > 3600]:
+        JOBS.pop(jid, None)
+    ordered = set()
+    try:
+        if os.path.exists(ORDERS_PATH):
+            with open(ORDERS_PATH, "r", encoding="utf-8") as f:
+                for line in f:
+                    try:
+                        ordered.add(json.loads(line).get("model_id"))
+                    except ValueError:
+                        pass
+    except Exception:
+        pass
+    limit = MODEL_TTL_DAYS * 86400
+    removed = 0
+    try:
+        for name in os.listdir(MODELS_DIR):
+            mid = name.split(".")[0].split("_")[0]
+            if mid in ordered:
+                continue
+            p = os.path.join(MODELS_DIR, name)
+            if os.path.isfile(p) and now - os.path.getmtime(p) > limit:
+                os.remove(p)
+                removed += 1
+    except Exception as e:
+        log("CLEANUP", e)
+    if removed:
+        log("CLEANUP", f"избришани {removed} стари фајлови")
+
+
+async def _periodic_cleanup():
+    while True:
+        try:
+            await asyncio.to_thread(cleanup_old_files)
+        except Exception as e:
+            log("CLEANUP", e)
+        await asyncio.sleep(3600)
+
+
+@app.on_event("startup")
+async def _startup():
+    asyncio.create_task(_periodic_cleanup())
+    log("START", f"Model D v{VERSION} | tripo={bool(TRIPO_API_KEY)} groq={bool(GROQ_API_KEY)} "
+                 f"slicer={bool(shutil.which(SLICER_BIN) or os.path.exists(SLICER_BIN))} pymeshfix={pymeshfix is not None}")
+
+
+# ---------------------------------------------------------------- API
+def health_payload():
     return {
-        "status": "ready",
-        "model_id": model_id,
-        "stl_url": f"/models/{model_id}_verified.stl",
-        "gcode_url": f"/models/{model_id}.gcode" if slicer_ok else None,
-        "supports": support_segments,
-        "message": base_msg + tripo_debug_note,
-        "recommended_material": rec_mat,
-        "material_reason": ai_data.get("material_reason", "Оптимален материјал според намената и оптоварувањето."),
-        "slicer_settings": slicer_settings,
-        "stats": {
-            "grams": round(grams_used, 1),
-            "print_time": print_time_str,
-            "material_cost_mkd": material_cost,
-            "selling_price_mkd": selling_price,
-            "is_watertight": bool(final_mesh.is_watertight),
-            "repair_status": "ok" if (final_mesh.is_watertight and slicer_ok) else "needs_review",
-            "is_fallback": is_fallback,
-            "slicer_ok": slicer_ok,
-            "dimensions_mm": [round(x, 1) for x in final_mesh.extents]
-        }
+        "status": "online", "service": "Model D Backend", "version": VERSION,
+        "tripo_enabled": bool(TRIPO_API_KEY), "groq_enabled": bool(GROQ_API_KEY),
+        "slicer_found": bool(shutil.which(SLICER_BIN) or os.path.exists(SLICER_BIN)),
+        "xvfb_found": bool(shutil.which("xvfb-run")), "pymeshfix": pymeshfix is not None,
+        "jobs_active": sum(1 for j in JOBS.values() if j["status"] == "processing"),
+        "learning_records": len(_RECORDS),
     }
+
+
+@app.get("/")
+def health_check():
+    return health_payload()
+
+
+@app.get("/api/health")
+def api_health():
+    return health_payload()
+
+
+@app.get("/api/config")
+def api_config():
+    return {
+        "version": VERSION, "bed_mm": BED_MM, "min_height_mm": MIN_H_MM, "max_height_mm": MAX_H_MM, "markup": MARKUP,
+        "min_price_mkd": MIN_PRICE_MKD, "currency": "ден.",
+        "materials": {k: {"label": v["label"], "note": v["note"], "price_per_g": v["price_per_g"]} for k, v in MATERIALS.items()},
+        "stages": [{"key": k, "label": l} for k, l in STAGES],
+        "max_per_day": MAX_PER_DAY,
+    }
+
+
+def _admin_ok(token: str) -> bool:
+    return bool(ADMIN_TOKEN) and hmac.compare_digest((token or "").encode(), ADMIN_TOKEN.encode())
+
+
+@app.get("/api/learning")
+async def api_learning(token: str = ""):
+    if not _admin_ok(token):
+        return {"ok": False, "error": "Забранет пристап (постави ADMIN_TOKEN)."}
+    return {"ok": True, "lessons": _LESSONS, "records": len(_RECORDS)}
+
+
+@app.get("/test-tripo")
+async def test_tripo_connection(token: str = ""):
+    if not _admin_ok(token):
+        return {"ok": False, "error": "Забранет пристап (постави ADMIN_TOKEN и повикај /test-tripo?token=...)."}
+    if not TRIPO_API_KEY:
+        return {"ok": False, "error": "TRIPO_API_KEY не е поставен!"}
+    try:
+        bal = await asyncio.to_thread(http_json_request, TRIPO_BALANCE_URL,
+                                      {"Authorization": f"Bearer {TRIPO_API_KEY}"}, None, 25)
+        return {"ok": bal.get("code") == 0, "balance": bal}
+    except Exception as e:
+        return {"ok": False, "exception": str(e)}
+
 
 @app.post("/api/generate")
 async def generate_3d(req: ChatRequest, request: Request):
-    ip = (request.headers.get("x-forwarded-for") or (request.client.host if request.client else "x")).split(",")[0].strip()
-    if not rate_ok(ip):
+    ip = client_ip(request)
+    if not rate_ok("chat:" + ip, limit=60):
         return {"status": "needs_info", "message": "Премногу барања од оваа адреса. Пробај повторно подоцна."}
+    if not groq_client:
+        return {"status": "needs_info", "message": "Серверот не е конфигуриран (нема GROQ_API_KEY)."}
+    history = clean_history(req.history)
+    if not history or history[-1]["role"] != "user":
+        return {"status": "needs_info", "message": "Напиши што сакаш да се направи."}
+    try:
+        raw = await call_groq(history)
+    except Exception as e:
+        log("GROQ", traceback.format_exc()[-400:])
+        return {"status": "needs_info", "message": "AI асистентот моментално не е достапен. Пробај повторно за малку."}
+    try:
+        ai_data = extract_json_object(raw)
+    except Exception:
+        log("GROQ", "невалиден JSON:", raw[:300])
+        return {"status": "needs_info", "message": "Не го разбрав барањето. Опиши го предметот и големината малку поинаку."}
+    if ai_data.get("status") == "needs_info":
+        return {"status": "needs_info", "message": str(ai_data.get("message") or "Дај ми повеќе детали.")}
+
+    if active_jobs_for(ip) >= 2:
+        return {"status": "needs_info", "message": "Веќе имаш две генерирања во тек. Почекај да завршат."}
     if not daily_ok():
         return {"status": "needs_info", "message": "Дневниот лимит на генерирања е достигнат. Пробај утре."}
-    if not groq_client:
-        return {"status": "needs_info", "message": "Грешка: Нема поставено GROQ_API_KEY на серверот."}
+    job = new_job(ip, "text")
+    asyncio.create_task(run_job(job, pipeline_text(job, ai_data, history, norm_service(req.service_mode))))
+    return {"status": "processing", "job_id": job["id"], "stages": [{"key": k, "label": l} for k, l in STAGES]}
 
-    try:
-        raw_text = await call_groq(req.history)
-    except Exception as e:
-        print("GROQ ERROR:", traceback.format_exc())
-        return {"status": "needs_info", "message": f"Groq AI грешка: {str(e)}"}
-
-    try:
-        ai_data = extract_json_object(raw_text)
-    except Exception as e:
-        print("RAW AI TEXT:", raw_text)
-        return {"status": "needs_info", "message": f"AI JSON грешка: {str(e)}"}
-
-    if ai_data.get("status") == "needs_info":
-        return ai_data
-
-    model_id = str(uuid.uuid4())[:8]
-    os.makedirs(MODELS_DIR, exist_ok=True)
-    verified_stl_path = os.path.join(MODELS_DIR, f"{model_id}_verified.stl")
-    gcode_path = os.path.join(MODELS_DIR, f"{model_id}.gcode")
-
-    try:
-        final_mesh = None
-        tripo_debug_note = ""
-        is_fallback = False
-        full_user_text = " ".join([m.get("content", "").lower() for m in req.history if m.get("role") == "user"])
-        is_pure_simple_cad = any(kw in full_user_text for kw in PURE_CAD_KEYWORDS) and len(full_user_text) < 90
-
-        tripo_prompt = (ai_data.get("tripo_prompt") or ai_data.get("prompt") or "").strip()
-        if not tripo_prompt:
-            first_user = next((m.get("content", "") for m in req.history if m.get("role") == "user"), "")
-            tripo_prompt = ("3D printable model, clean geometry, white clay: " + first_user)[:300]
-
-        use_tripo = bool(TRIPO_API_KEY) and (ai_data.get("mode") == "tripo" or not is_pure_simple_cad)
-
-        if use_tripo:
-            try:
-                final_mesh = await generate_with_tripo(
-                    tripo_prompt,
-                    verified_stl_path,
-                    float(ai_data.get("target_height_mm") or 80.0)
-                )
-            except Exception as tripo_err:
-                tripo_debug_note = f" (Tripo забелешка: {str(tripo_err)})"
-                print("TRIPO FALLBACK:", traceback.format_exc())
-                is_fallback = True
-
-        if final_mesh is None:
-            script_code = (
-                ai_data.get("cad_script")
-                or ai_data.get("script")
-                or ai_data.get("code")
-                or ai_data.get("python_code")
-                or ""
-            ).strip()
-
-            if script_code:
-                try:
-                    final_mesh = run_cad_script(script_code)
-                except Exception:
-                    print("CAD FALLBACK:", traceback.format_exc())
-
-            if final_mesh is None:
-                is_fallback = True
-                h = min(max(float(ai_data.get("target_height_mm") or 60.0), 15.0), 200.0)
-                if "konus" in full_user_text or "конус" in full_user_text or "elka" in full_user_text or "елка" in full_user_text:
-                    final_mesh = trimesh.creation.cone(radius=h * 0.35, height=h)
-                elif "cilindar" in full_user_text or "цилиндар" in full_user_text or "casa" in full_user_text or "чаша" in full_user_text:
-                    final_mesh = trimesh.creation.cylinder(radius=h * 0.4, height=h)
-                else:
-                    final_mesh = trimesh.creation.box(extents=[h, h * 0.6, max(h * 0.3, 10.0)])
-
-        result = await finalize_and_slice(final_mesh, model_id, ai_data, tripo_debug_note, is_fallback)
-        result["tripo_prompt"] = tripo_prompt
-        result["message"] += f" [Испратено до генераторот: \"{tripo_prompt[:140]}\"]"
-        return result
-    except Exception as e:
-        print("3D/SLICER ERROR:", traceback.format_exc())
-        return {
-            "status": "needs_info",
-            "message": f"Техничка грешка при 3D генерација: {str(e)}"
-        }
-
-class ImageRequest(BaseModel):
-    image: str                      # data URL (data:image/png;base64,...) или чист base64
-    target_height_mm: float = 80.0
-    material: str = "PLA"
 
 @app.post("/api/generate-image")
 async def generate_from_image(req: ImageRequest, request: Request):
-    ip = (request.headers.get("x-forwarded-for") or (request.client.host if request.client else "x")).split(",")[0].strip()
-    if not rate_ok(ip, limit=10):
+    ip = client_ip(request)
+    if not rate_ok("img:" + ip, limit=10):
         return {"status": "needs_info", "message": "Премногу барања од оваа адреса. Пробај повторно подоцна."}
-    if not daily_ok():
-        return {"status": "needs_info", "message": "Дневниот лимит на генерирања е достигнат. Пробај утре."}
     if not TRIPO_API_KEY:
-        return {"status": "needs_info", "message": "Грешка: Нема поставено TRIPO_API_KEY на серверот."}
+        return {"status": "needs_info", "message": "Серверот не е конфигуриран (нема TRIPO_API_KEY)."}
     try:
         raw = req.image.split(",", 1)[1] if req.image.startswith("data:") else req.image
         img = base64.b64decode(raw)
@@ -699,44 +1389,94 @@ async def generate_from_image(req: ImageRequest, request: Request):
         ftype, ctype = "webp", "image/webp"
     else:
         return {"status": "needs_info", "message": "Поддржани се само PNG, JPG и WEBP слики."}
+    material = req.material if req.material in MATERIALS else "PLA"
+    height = min(max(float(req.target_height_mm or 80.0), MIN_H_MM), MAX_H_MM)
+    if active_jobs_for(ip) >= 2:
+        return {"status": "needs_info", "message": "Веќе имаш две генерирања во тек. Почекај да завршат."}
+    if not daily_ok():
+        return {"status": "needs_info", "message": "Дневниот лимит на генерирања е достигнат. Пробај утре."}
+    job = new_job(ip, "image")
+    asyncio.create_task(run_job(job, pipeline_image(job, img, ftype, ctype, material, height)))
+    return {"status": "processing", "job_id": job["id"], "stages": [{"key": k, "label": l} for k, l in STAGES]}
 
-    material = req.material if req.material in MATERIAL_PRICES_MKD_PER_G else "PLA"
-    height = min(max(float(req.target_height_mm or 80.0), 15.0), 220.0)
-    model_id = str(uuid.uuid4())[:8]
-    os.makedirs(MODELS_DIR, exist_ok=True)
-    verified_stl_path = os.path.join(MODELS_DIR, f"{model_id}_verified.stl")
+
+@app.get("/api/job/{job_id}")
+async def get_job(job_id: str):
+    job = JOBS.get(job_id)
+    if not job:
+        return {"status": "failed", "message": "Задачата не е пронајдена (серверот можеби се рестартирал). Пробај повторно."}
+    return job_public(job)
+
+
+@app.post("/api/feedback")
+async def post_feedback(fb: FeedbackRequest, request: Request):
+    if not rate_ok("fb:" + client_ip(request), limit=40):
+        return {"status": "error", "message": "Премногу барања."}
+    if not MODEL_ID_RE.match(fb.model_id) or fb.rating not in (-1, 1):
+        return {"status": "error", "message": "Невалидна оценка."}
+    rec = _RECORDS.get(fb.model_id)
+    if rec is not None:
+        rec["rating"] = fb.rating
+        global _LESSONS
+        _LESSONS = update_lessons(list(_RECORDS.values())[-2000:])
+    _append_learn({"feedback": True, "id": fb.model_id, "rating": fb.rating, "reason": (fb.reason or "")[:200], "ts": int(time.time())})
+    return {"status": "ok"}
+
+
+def _notify_telegram(text: str):
+    if not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
+        return
     try:
-        auth = {"Authorization": f"Bearer {TRIPO_API_KEY}"}
-        up = await asyncio.to_thread(
-            http_upload_file, "https://api.tripo3d.ai/v2/openapi/upload", auth, f"image.{ftype}", img, ctype, 60
-        )
-        data = up.get("data") or {}
-        token = data.get("image_token") or data.get("file_token")
-        if up.get("code") != 0 or not token:
-            raise RuntimeError(f"Upload одбиен: {str(up)[:200]}")
-        payload = {"type": "image_to_model", "file": {"type": ftype, "file_token": token}}
-        final_mesh = await generate_with_tripo("", verified_stl_path, height, payload=payload)
+        http_json_request(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage", {"Content-Type": "application/json"},
+                          {"chat_id": TELEGRAM_CHAT_ID, "text": text[:3500]}, 15)
     except Exception as e:
-        print("IMAGE TO 3D ERROR:", traceback.format_exc())
-        return {"status": "needs_info", "message": f"Грешка при генерирање од слика: {str(e)}"}
-    try:
-        ai_data = {
-            "recommended_material": material,
-            "material_reason": "Избрана од корисникот.",
-            "message": "3D моделот е направен од твојата слика, поправен и пресметан во слајсер.",
-        }
-        return await finalize_and_slice(final_mesh, model_id, ai_data, "")
-    except Exception as e:
-        print("3D/SLICER ERROR:", traceback.format_exc())
-        return {"status": "needs_info", "message": f"Техничка грешка при 3D генерација: {str(e)}"}
+        log("TELEGRAM", str(e)[:200])
+
 
 @app.post("/api/order")
-async def create_order(order: OrderRequest):
-    if not re.fullmatch(r"[0-9a-f\-]{8}", order.model_id) or not os.path.exists(os.path.join(MODELS_DIR, f"{order.model_id}_verified.stl")):
-        return {"status": "error", "message": "Моделот не постои. Генерирај го повторно пред да нарачаш."}
-    order_record = order.model_dump()
-    order_record["created_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
-    order_record["verified_file"] = os.path.join(MODELS_DIR, f"{order.model_id}_verified.stl")
-    with open(os.path.join(DATA_DIR, "orders_database.jsonl"), "a", encoding="utf-8") as db:
-        db.write(json.dumps(order_record, ensure_ascii=False) + "\n")
-    return {"status": "confirmed", "message": "Нарачката е примена! Проверениот STL фајл е подготвен за 3D печатач."}
+async def create_order(order: OrderRequest, request: Request):
+    ip = client_ip(request)
+    if not rate_ok("order:" + ip, limit=15):
+        return {"status": "error", "message": "Премногу нарачки од оваа адреса. Пробај подоцна."}
+    if not order.consent:
+        return {"status": "error", "message": "Мора да се согласиш со политиката за приватност."}
+    name = order.customer_name.strip()
+    contact = order.customer_contact.strip()
+    digits = re.sub(r"\D", "", contact)
+    if not (2 <= len(name) <= 80):
+        return {"status": "error", "message": "Внеси име (2–80 знаци)."}
+    if not ("@" in contact or len(digits) >= 7) or len(contact) > 120:
+        return {"status": "error", "message": "Внеси валиден телефон или email."}
+    if not MODEL_ID_RE.match(order.model_id):
+        return {"status": "error", "message": "Невалиден модел."}
+    stl = os.path.join(MODELS_DIR, f"{order.model_id}_verified.stl")
+    meta_path = os.path.join(MODELS_DIR, f"{order.model_id}.meta.json")
+    if not os.path.exists(stl) or not os.path.exists(meta_path):
+        return {"status": "error", "message": "Моделот не постои (можеби е истечен). Генерирај го повторно."}
+    try:
+        with open(meta_path, "r", encoding="utf-8") as f:
+            meta = json.load(f)
+    except Exception:
+        return {"status": "error", "message": "Податоците за моделот недостасуваат."}
+    material = order.material if order.material in MATERIALS else "PLA"
+    qty = min(max(int(order.quantity or 1), 1), 50)
+    mode = norm_service(order.service_mode)
+    unit = int(meta["prices"][material]["price_mkd"])
+    total = 0 if mode == "software" else unit * qty
+    order_id = "MD-" + time.strftime("%y%m%d") + "-" + uuid.uuid4().hex[:5].upper()
+    record = {
+        "order_id": order_id, "created_at": time.strftime("%Y-%m-%d %H:%M:%S"), "model_id": order.model_id,
+        "material": material, "quantity": qty, "service_mode": mode, "unit_price_mkd": unit, "total_price_mkd": total,
+        "price_is_estimate": bool(meta.get("is_estimate")), "customer_name": name, "customer_contact": contact,
+        "note": order.note.strip()[:500], "consent": True, "verified_file": stl,
+    }
+    with open(ORDERS_PATH, "a", encoding="utf-8") as db:
+        db.write(json.dumps(record, ensure_ascii=False) + "\n")
+    asyncio.create_task(asyncio.to_thread(
+        _notify_telegram,
+        f"🆕 Нарачка {order_id}\n{name} · {contact}\n{material} × {qty} · {'само фајлови' if mode == 'software' else 'целосна услуга'}\n"
+        f"Цена: {total} ден.{' (проценка)' if record['price_is_estimate'] else ''}\nМодел: {order.model_id}\n{record['note']}"))
+    return {
+        "status": "confirmed", "order_id": order_id, "price_mkd": total, "service_mode": mode,
+        "message": "Нарачката е примена. Ќе те контактираме на оставениот контакт.",
+    }
