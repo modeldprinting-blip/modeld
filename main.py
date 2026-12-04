@@ -59,7 +59,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-VERSION = "5.0"
+import auth
+
+VERSION = "5.1"
 
 # ---------------------------------------------------------------- конфигурација
 DATA_DIR = os.environ.get("DATA_DIR", ".")
@@ -68,6 +70,7 @@ ORDERS_PATH = os.path.join(DATA_DIR, "orders_database.jsonl")
 LEARN_LOG = os.path.join(DATA_DIR, "learning.jsonl")
 LESSONS_PATH = os.path.join(DATA_DIR, "lessons.json")
 os.makedirs(MODELS_DIR, exist_ok=True)
+auth.init_db(os.path.join(DATA_DIR, "modeld.db"))
 
 GROQ_API_KEY = (os.environ.get("GROQ_API_KEY") or "").strip()
 TRIPO_API_KEY = (os.environ.get("TRIPO_API_KEY") or "").strip()
@@ -84,7 +87,12 @@ def _int_env(name: str, default: int) -> int:
         return default
 
 
-MAX_PER_DAY = _int_env("MAX_PER_DAY", 60)
+MAX_PER_DAY = _int_env("MAX_PER_DAY", 0)          # вкупно дневно за сите; 0 = без лимит
+USER_PER_DAY = _int_env("USER_PER_DAY", 0)        # по најавен корисник; 0 = без лимит
+GUEST_PER_DAY = _int_env("GUEST_PER_DAY", 0)      # по гостин (по IP); 0 = без лимит
+REQUIRE_LOGIN = (os.environ.get("REQUIRE_LOGIN_TO_GENERATE") or "") == "1"
+REQUIRE_LOGIN_ORDER = (os.environ.get("REQUIRE_LOGIN_TO_ORDER") or "") == "1"
+GOOGLE_CLIENT_ID = (os.environ.get("GOOGLE_CLIENT_ID") or "").strip()
 MAX_RETRIES = max(0, min(_int_env("MAX_RETRIES", 1), 2))
 MODEL_TTL_DAYS = _int_env("MODEL_TTL_DAYS", 14)
 
@@ -166,6 +174,8 @@ _day = {"d": "", "n": 0}
 
 
 def daily_ok() -> bool:
+    if MAX_PER_DAY <= 0:
+        return True
     today = time.strftime("%Y-%m-%d")
     if _day["d"] != today:
         _day["d"], _day["n"] = today, 0
@@ -744,20 +754,27 @@ def clean_history(history: list) -> list:
     return out
 
 
+GROQ_MODELS = [m.strip() for m in (os.environ.get("GROQ_MODELS") or
+               "llama-3.3-70b-versatile,llama-3.1-8b-instant,openai/gpt-oss-120b").split(",") if m.strip()]
+_DEAD_MODELS: set = set()
+
+
 async def call_groq(history: list[dict]) -> str:
     system = SYSTEM_PROMPT + build_lessons_block(_LESSONS)
     messages = [{"role": "system", "content": system}] + history
     last_error = None
-    for model_name in ["llama-3.3-70b-versatile", "openai/gpt-oss-120b", "llama-3.1-8b-instant"]:
+    for model_name in [m for m in GROQ_MODELS if m not in _DEAD_MODELS]:
         try:
-            completion = await groq_client.chat.completions.create(
+            completion = await asyncio.wait_for(groq_client.chat.completions.create(
                 model=model_name, messages=messages, temperature=0.2, max_tokens=2048
-            )
+            ), timeout=30)
             content = (completion.choices[0].message.content or "").strip()
             if content:
                 return content
         except Exception as e:
             last_error = f"{model_name}: {e}"
+            if "model_not_found" in str(e) or "decommission" in str(e).lower():
+                _DEAD_MODELS.add(model_name)   # не го пробувај повторно до рестарт
             log("GROQ", "retry", last_error)
     raise RuntimeError(last_error or "Groq не врати одговор")
 
@@ -869,6 +886,9 @@ def simple_fallback_mesh(text: str, height: float):
 
 
 # ---------------------------------------------------------------- поправка на мрежа
+MAX_FACES = _int_env("MAX_FACES", 250000)
+
+
 def repair_mesh(mesh):
     """Отстранува остатоци, затвора дупки, нормали, па pymeshfix ако треба."""
     if isinstance(mesh, trimesh.Scene):
@@ -892,6 +912,15 @@ def repair_mesh(mesh):
                 mesh = fixed
         except Exception as e:
             log("REPAIR", "pymeshfix", e)
+    # Премногу триаголници го забавуваат слајсерот (може да виси). Ако е возможно, поедностави.
+    try:
+        if len(mesh.faces) > MAX_FACES:
+            simp = mesh.simplify_quadric_decimation(face_count=MAX_FACES)
+            if len(simp.faces) > 0 and simp.is_watertight == mesh.is_watertight or simp.is_watertight:
+                log("REPAIR", f"поедноставен {len(mesh.faces)} -> {len(simp.faces)} триаголници")
+                mesh = simp
+    except Exception as e:
+        log("REPAIR", "simplify", e)
     return mesh
 
 
@@ -950,6 +979,24 @@ def extract_support_segments(gcode_path: str, max_segments: int = 6000):
     return [[round(v, 1) for v in sg] for sg in segs]
 
 
+SLICER_TIMEOUT = _int_env("SLICER_TIMEOUT", 360)
+
+
+def _run_group(cmd: list, timeout: int):
+    """Стартува процес во своја група и при истек го убива целото стебло (xvfb-run + prusa-slicer)."""
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    try:
+        out, err = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, 9)
+        except Exception:
+            p.kill()
+        p.communicate()
+        raise RuntimeError(f"слајсерот истече по {timeout}с (премногу сложен модел)")
+    return subprocess.CompletedProcess(cmd, p.returncode, out, err)
+
+
 async def run_slicer(stl_path: str, gcode_path: str):
     """Враќа (ok, grams, time_str, error)."""
     cmd = [
@@ -965,7 +1012,7 @@ async def run_slicer(stl_path: str, gcode_path: str):
     grams, tstr = 0.0, ""
     try:
         async with _slicer_sem:
-            proc = await asyncio.to_thread(lambda: subprocess.run(cmd, capture_output=True, text=True, timeout=240))
+            proc = await asyncio.to_thread(_run_group, cmd, SLICER_TIMEOUT)
         if proc.returncode != 0:
             err = (proc.stderr or proc.stdout or "")[-300:].strip()
             log("SLICER", "STDERR:", err)
@@ -992,9 +1039,9 @@ async def run_slicer(stl_path: str, gcode_path: str):
 JOBS: dict = {}
 
 
-def new_job(ip: str, kind: str) -> dict:
+def new_job(ip: str, kind: str, user_id=None, usage_key=None, title: str = "") -> dict:
     jid = uuid.uuid4().hex[:12]
-    job = {"id": jid, "kind": kind, "status": "processing", "stage": "understand", "stage_index": 0,
+    job = {"user_id": user_id, "usage_key": usage_key, "title": title, "id": jid, "kind": kind, "status": "processing", "stage": "understand", "stage_index": 0,
            "detail": "", "attempt": 1, "created": time.time(), "updated": time.time(), "ip": ip, "result": None, "message": ""}
     JOBS[jid] = job
     return job
@@ -1086,6 +1133,12 @@ async def finalize_model(job, mesh, model_id, ai_data, *, tripo_prompt, attempts
                        "recommended": result["recommended_material"]}, f, ensure_ascii=False)
     except Exception as e:
         log("META", e)
+
+    try:
+        with open(os.path.join(MODELS_DIR, f"{model_id}.result.json"), "w", encoding="utf-8") as f:
+            json.dump(result, f, ensure_ascii=False)
+    except Exception as e:
+        log("RESULT", e)
 
     final_ok = (not assess["hard_fail"]) and not is_fallback and slicer_ok
     record_generation({
@@ -1217,7 +1270,17 @@ async def run_job(job, coro):
     try:
         job["result"] = await asyncio.wait_for(coro, timeout=600)
         job["status"] = "ready"
+        if job.get("user_id"):
+            try:
+                await asyncio.to_thread(auth.save_generation, job["user_id"], job["result"], job.get("title", ""), job["kind"])
+            except Exception as e:
+                log(job["id"], "HISTORY", e)
     except Exception as e:
+        if job.get("usage_key"):
+            try:
+                auth.usage_refund(job["usage_key"])
+            except Exception:
+                pass
         log(job["id"], "JOB FAILED", traceback.format_exc()[-800:])
         job["status"] = "failed"
         job["message"] = friendly_error(e)
@@ -1284,6 +1347,7 @@ def health_payload():
         "tripo_enabled": bool(TRIPO_API_KEY), "groq_enabled": bool(GROQ_API_KEY),
         "slicer_found": bool(shutil.which(SLICER_BIN) or os.path.exists(SLICER_BIN)),
         "xvfb_found": bool(shutil.which("xvfb-run")), "pymeshfix": pymeshfix is not None,
+        "google_enabled": bool(GOOGLE_CLIENT_ID), "mail_configured": auth.mail_configured(),
         "jobs_active": sum(1 for j in JOBS.values() if j["status"] == "processing"),
         "learning_records": len(_RECORDS),
     }
@@ -1306,7 +1370,9 @@ def api_config():
         "min_price_mkd": MIN_PRICE_MKD, "currency": "ден.",
         "materials": {k: {"label": v["label"], "note": v["note"], "price_per_g": v["price_per_g"]} for k, v in MATERIALS.items()},
         "stages": [{"key": k, "label": l} for k, l in STAGES],
-        "max_per_day": MAX_PER_DAY,
+        "limits": {"guest_per_day": GUEST_PER_DAY, "user_per_day": USER_PER_DAY},
+        "auth": {"google_client_id": GOOGLE_CLIENT_ID, "email_enabled": auth.mail_configured(),
+                 "require_login": REQUIRE_LOGIN, "require_login_order": REQUIRE_LOGIN_ORDER},
     }
 
 
@@ -1335,6 +1401,278 @@ async def test_tripo_connection(token: str = ""):
         return {"ok": False, "exception": str(e)}
 
 
+# ---------------------------------------------------------------- корисници: помошници
+def current_user(request):
+    h = request.headers.get("authorization") or ""
+    if h.lower().startswith("bearer "):
+        try:
+            return auth.session_user(h[7:].strip())
+        except Exception:
+            return None
+    return None
+
+
+def quota_key(user, ip: str):
+    return (f"u:{user['id']}", USER_PER_DAY) if user else (f"g:{ip_tag(ip)}", GUEST_PER_DAY)
+
+
+def quota_public(key: str, user) -> dict:
+    limit = USER_PER_DAY if user else GUEST_PER_DAY
+    used = auth.usage_today(key)
+    return {"limit": limit, "used": used, "remaining": None if limit <= 0 else max(limit - used, 0)}
+
+
+def begin_generation(request, ip: str):
+    """Проверува најава и лимити. Враќа (user, usage_key, грешка_или_None)."""
+    user = current_user(request)
+    if REQUIRE_LOGIN and not user:
+        return None, None, {"status": "needs_info", "auth_required": True, "message": "Најави се за да направиш модел."}
+    key, limit = quota_key(user, ip)
+    if not auth.usage_try(key, limit):
+        more = "" if user else " Најави се за повеќе."
+        return user, key, {"status": "needs_info", "message": f"Го достигна дневниот лимит на генерирања ({limit}).{more}", "auth_required": not user}
+    if not daily_ok():
+        auth.usage_refund(key)
+        return user, key, {"status": "needs_info", "message": "Дневниот лимит на генерирања е достигнат. Пробај утре."}
+    return user, key, None
+
+
+def _err(message: str, **extra) -> dict:
+    return {"status": "error", "message": message, **extra}
+
+
+def _session_ok(user: dict, request) -> dict:
+    token = auth.create_session(user["id"], request.headers.get("user-agent") or "")
+    return {"status": "ok", "token": token, "user": auth.public_user(user)}
+
+
+class RegisterReq(BaseModel):
+    email: str
+    password: str
+    name: str = ""
+    consent: bool = False
+
+
+class LoginReq(BaseModel):
+    email: str
+    password: str
+
+
+class GoogleReq(BaseModel):
+    credential: str
+
+
+class TokenReq(BaseModel):
+    token: str
+
+
+class EmailReq(BaseModel):
+    email: str
+
+
+class ResetReq(BaseModel):
+    token: str
+    password: str
+
+
+class ProfileReq(BaseModel):
+    name: str | None = None
+    contact: str | None = None
+
+
+class DeleteReq(BaseModel):
+    password: str = ""
+    confirm: str = ""
+
+
+@app.post("/api/auth/register")
+async def api_register(req: RegisterReq, request: Request):
+    ip = client_ip(request)
+    if not rate_ok("reg:" + ip, limit=10):
+        return _err("Премногу обиди. Пробај повторно подоцна.")
+    email = req.email.strip()
+    if not auth.valid_email(email):
+        return _err("Внеси валиден email.")
+    msg = auth.check_password_rules(req.password, email)
+    if msg:
+        return _err(msg)
+    if not req.consent:
+        return _err("Потврди дека ја прифаќаш Политиката за приватност.")
+    mail = auth.mail_configured()
+    try:
+        user = await asyncio.to_thread(auth.create_user, email, req.name, req.password, None, not mail)
+    except ValueError:
+        ex = auth.get_user_by_email(email)
+        if ex and not ex.get("pw_hash") and ex.get("google_sub"):
+            return _err("Овој email е регистриран преку Google. Најави се со Google.")
+        return _err("Овој email е веќе регистриран. Најави се или постави нова лозинка.")
+    if mail:
+        sent = await asyncio.to_thread(auth.send_verification, user)
+        return {"status": "ok", "verify_required": True, "email": email, "mail_failed": not sent,
+                "message": "Испративме линк за потврда на " + email + "." if sent else "Сметката е создадена, но не успеавме да испратиме email. Пробај „Прати повторно“."}
+    return _session_ok(user, request)
+
+
+@app.post("/api/auth/login")
+async def api_login(req: LoginReq, request: Request):
+    ip = client_ip(request)
+    email = req.email.strip().lower()
+    keys = ["e:" + email, "i:" + ip]
+    if any(auth.login_blocked(k) for k in keys):
+        return _err("Премногу погрешни обиди. Пробај повторно за 15 минути.")
+    user = auth.get_user_by_email(email)
+    good = await asyncio.to_thread(auth.verify_password, req.password[:200], user.get("pw_hash") if user else None)
+    if not (user and good):
+        for k in keys:
+            auth.login_failed(k)
+        if user and not user.get("pw_hash") and user.get("google_sub"):
+            return _err("Оваа сметка е направена со Google. Најави се со Google или постави лозинка преку „Заборавена лозинка“.")
+        return _err("Погрешен email или лозинка.")
+    auth.login_ok("e:" + email)
+    if not user.get("email_verified") and auth.mail_configured():
+        return {"status": "unverified", "email": user["email"], "message": "Потврди го email-от пред да се најавиш. Провери го сандачето (и спам)."}
+    return _session_ok(user, request)
+
+
+@app.post("/api/auth/google")
+async def api_google(req: GoogleReq, request: Request):
+    if not rate_ok("goo:" + client_ip(request), limit=30):
+        return _err("Премногу обиди. Пробај повторно подоцна.")
+    try:
+        info = await asyncio.to_thread(auth.verify_google_credential, req.credential, GOOGLE_CLIENT_ID)
+    except ValueError as e:
+        return _err(str(e))
+    user = await asyncio.to_thread(auth.login_with_google, info)
+    return _session_ok(user, request)
+
+
+@app.post("/api/auth/verify")
+async def api_verify(req: TokenReq, request: Request):
+    uid = await asyncio.to_thread(auth.consume_token, req.token, "verify")
+    if not uid:
+        return _err("Линкот е невалиден или истечен. Побарај нов.")
+    auth.mark_verified(uid)
+    return _session_ok(auth.get_user(uid), request)
+
+
+@app.post("/api/auth/resend")
+async def api_resend(req: EmailReq, request: Request):
+    email = req.email.strip().lower()
+    if not auth.mail_rate_ok("rs:" + email) or not rate_ok("rs:" + client_ip(request), limit=10):
+        return _err("Премногу барања. Пробај повторно подоцна.")
+    user = auth.get_user_by_email(email)
+    if user and not user.get("email_verified") and auth.mail_configured():
+        await asyncio.to_thread(auth.send_verification, user)
+    return {"status": "ok", "message": "Ако сметката постои и не е потврдена, испративме нов линк."}
+
+
+@app.post("/api/auth/forgot")
+async def api_forgot(req: EmailReq, request: Request):
+    if not auth.mail_configured():
+        return _err("Ресетирањето на лозинка не е достапно додека не се подеси email на серверот.")
+    email = req.email.strip().lower()
+    if not auth.mail_rate_ok("fg:" + email) or not rate_ok("fg:" + client_ip(request), limit=10):
+        return _err("Премногу барања. Пробај повторно подоцна.")
+    user = auth.get_user_by_email(email)
+    if user:
+        await asyncio.to_thread(auth.send_reset, user)
+    return {"status": "ok", "message": "Ако постои сметка со тој email, испративме линк за нова лозинка."}
+
+
+@app.post("/api/auth/reset")
+async def api_reset(req: ResetReq, request: Request):
+    msg = auth.check_password_rules(req.password)
+    if msg:
+        return _err(msg)
+    uid = await asyncio.to_thread(auth.consume_token, req.token, "reset")
+    if not uid:
+        return _err("Линкот е невалиден или истечен. Побарај нов.")
+    await asyncio.to_thread(auth.set_password, uid, req.password)
+    auth.mark_verified(uid)
+    auth.delete_all_sessions(uid)
+    return {"status": "ok", "message": "Лозинката е сменета. Најави се со новата лозинка."}
+
+
+@app.post("/api/auth/logout")
+async def api_logout(request: Request):
+    h = request.headers.get("authorization") or ""
+    if h.lower().startswith("bearer "):
+        auth.delete_session(h[7:].strip())
+    return {"status": "ok"}
+
+
+@app.get("/api/me")
+async def api_me(request: Request):
+    user = current_user(request)
+    if not user:
+        return {"status": "unauthorized"}
+    key, _ = quota_key(user, client_ip(request))
+    return {"status": "ok", "user": auth.public_user(user), "quota": quota_public(key, user)}
+
+
+@app.post("/api/me/profile")
+async def api_profile(req: ProfileReq, request: Request):
+    user = current_user(request)
+    if not user:
+        return {"status": "unauthorized"}
+    auth.update_profile(user["id"], req.name, req.contact)
+    return {"status": "ok", "user": auth.public_user(auth.get_user(user["id"]))}
+
+
+@app.post("/api/me/delete")
+async def api_delete_me(req: DeleteReq, request: Request):
+    user = current_user(request)
+    if not user:
+        return {"status": "unauthorized"}
+    if req.confirm != "DELETE":
+        return _err("Напиши DELETE за да потврдиш.")
+    if user.get("pw_hash") and not await asyncio.to_thread(auth.verify_password, req.password[:200], user["pw_hash"]):
+        return _err("Погрешна лозинка.")
+    await asyncio.to_thread(auth.delete_user, user["id"])
+    return {"status": "ok", "message": "Сметката е избришана."}
+
+
+@app.get("/api/me/export")
+async def api_export_me(request: Request):
+    user = current_user(request)
+    if not user:
+        return {"status": "unauthorized"}
+    return {"status": "ok", "data": await asyncio.to_thread(auth.export_user, user["id"])}
+
+
+@app.get("/api/history")
+async def api_history(request: Request):
+    user = current_user(request)
+    if not user:
+        return {"status": "unauthorized"}
+    items = await asyncio.to_thread(auth.list_generations, user["id"])
+    for it in items:
+        it["available"] = os.path.exists(os.path.join(MODELS_DIR, f"{it['model_id']}.result.json"))
+    return {"status": "ok", "items": items}
+
+
+@app.get("/api/history/{model_id}")
+async def api_history_item(model_id: str, request: Request):
+    user = current_user(request)
+    if not user:
+        return {"status": "unauthorized"}
+    if not MODEL_ID_RE.match(model_id) or auth.generation_owner(model_id) != user["id"]:
+        return _err("Моделот не е пронајден.")
+    path = os.path.join(MODELS_DIR, f"{model_id}.result.json")
+    if not os.path.exists(path):
+        return {"status": "expired", "message": f"Овој модел е избришан (се чуваат {MODEL_TTL_DAYS} дена)."}
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+@app.get("/api/orders/mine")
+async def api_orders_mine(request: Request):
+    user = current_user(request)
+    if not user:
+        return {"status": "unauthorized"}
+    return {"status": "ok", "items": await asyncio.to_thread(auth.list_orders, user["id"])}
+
+
 @app.post("/api/generate")
 async def generate_3d(req: ChatRequest, request: Request):
     ip = client_ip(request)
@@ -1358,19 +1696,21 @@ async def generate_3d(req: ChatRequest, request: Request):
     if ai_data.get("status") == "needs_info":
         return {"status": "needs_info", "message": str(ai_data.get("message") or "Дај ми повеќе детали.")}
 
-    if active_jobs_for(ip) >= 2:
-        return {"status": "needs_info", "message": "Веќе имаш две генерирања во тек. Почекај да завршат."}
-    if not daily_ok():
-        return {"status": "needs_info", "message": "Дневниот лимит на генерирања е достигнат. Пробај утре."}
-    job = new_job(ip, "text")
+    if active_jobs_for(ip) >= 3:
+        return {"status": "needs_info", "message": "Веќе имаш неколку генерирања во тек. Почекај да завршат."}
+    user, key, gate_err = begin_generation(request, ip)
+    if gate_err:
+        return gate_err
+    title = next((m["content"] for m in history if m["role"] == "user"), "")
+    job = new_job(ip, "text", user["id"] if user else None, key, title)
     asyncio.create_task(run_job(job, pipeline_text(job, ai_data, history, norm_service(req.service_mode))))
-    return {"status": "processing", "job_id": job["id"], "stages": [{"key": k, "label": l} for k, l in STAGES]}
+    return {"status": "processing", "job_id": job["id"], "stages": [{"key": k, "label": l} for k, l in STAGES], "quota": quota_public(key, user)}
 
 
 @app.post("/api/generate-image")
 async def generate_from_image(req: ImageRequest, request: Request):
     ip = client_ip(request)
-    if not rate_ok("img:" + ip, limit=10):
+    if not rate_ok("img:" + ip, limit=20):
         return {"status": "needs_info", "message": "Премногу барања од оваа адреса. Пробај повторно подоцна."}
     if not TRIPO_API_KEY:
         return {"status": "needs_info", "message": "Серверот не е конфигуриран (нема TRIPO_API_KEY)."}
@@ -1391,13 +1731,14 @@ async def generate_from_image(req: ImageRequest, request: Request):
         return {"status": "needs_info", "message": "Поддржани се само PNG, JPG и WEBP слики."}
     material = req.material if req.material in MATERIALS else "PLA"
     height = min(max(float(req.target_height_mm or 80.0), MIN_H_MM), MAX_H_MM)
-    if active_jobs_for(ip) >= 2:
-        return {"status": "needs_info", "message": "Веќе имаш две генерирања во тек. Почекај да завршат."}
-    if not daily_ok():
-        return {"status": "needs_info", "message": "Дневниот лимит на генерирања е достигнат. Пробај утре."}
-    job = new_job(ip, "image")
+    if active_jobs_for(ip) >= 3:
+        return {"status": "needs_info", "message": "Веќе имаш неколку генерирања во тек. Почекај да завршат."}
+    user, key, gate_err = begin_generation(request, ip)
+    if gate_err:
+        return gate_err
+    job = new_job(ip, "image", user["id"] if user else None, key, "(слика или скица)")
     asyncio.create_task(run_job(job, pipeline_image(job, img, ftype, ctype, material, height)))
-    return {"status": "processing", "job_id": job["id"], "stages": [{"key": k, "label": l} for k, l in STAGES]}
+    return {"status": "processing", "job_id": job["id"], "stages": [{"key": k, "label": l} for k, l in STAGES], "quota": quota_public(key, user)}
 
 
 @app.get("/api/job/{job_id}")
@@ -1436,6 +1777,9 @@ def _notify_telegram(text: str):
 @app.post("/api/order")
 async def create_order(order: OrderRequest, request: Request):
     ip = client_ip(request)
+    user = current_user(request)
+    if REQUIRE_LOGIN_ORDER and not user:
+        return {"status": "error", "auth_required": True, "message": "Најави се за да нарачаш."}
     if not rate_ok("order:" + ip, limit=15):
         return {"status": "error", "message": "Премногу нарачки од оваа адреса. Пробај подоцна."}
     if not order.consent:
@@ -1472,10 +1816,16 @@ async def create_order(order: OrderRequest, request: Request):
     }
     with open(ORDERS_PATH, "a", encoding="utf-8") as db:
         db.write(json.dumps(record, ensure_ascii=False) + "\n")
+    try:
+        await asyncio.to_thread(auth.save_order, record, user["id"] if user else None)
+        if user:
+            auth.update_profile(user["id"], name=None if user.get("name") else name, contact=contact)
+    except Exception as e:
+        log("ORDER", "db", e)
     asyncio.create_task(asyncio.to_thread(
         _notify_telegram,
         f"🆕 Нарачка {order_id}\n{name} · {contact}\n{material} × {qty} · {'само фајлови' if mode == 'software' else 'целосна услуга'}\n"
-        f"Цена: {total} ден.{' (проценка)' if record['price_is_estimate'] else ''}\nМодел: {order.model_id}\n{record['note']}"))
+        f"Цена: {total} ден.{' (проценка)' if record['price_is_estimate'] else ''}\nМодел: {order.model_id}\n{record['note']}\n{'Корисник: ' + user['email'] if user else 'Гостин'}"))
     return {
         "status": "confirmed", "order_id": order_id, "price_mkd": total, "service_mode": mode,
         "message": "Нарачката е примена. Ќе те контактираме на оставениот контакт.",
