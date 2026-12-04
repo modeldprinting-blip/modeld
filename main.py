@@ -813,7 +813,7 @@ async def generate_with_tripo(payload_base: dict, target_height_mm: float, glb_p
                               on_wait=None):
     headers = {"Content-Type": "application/json", "Authorization": f"Bearer {TRIPO_API_KEY}"}
     rich = dict(payload_base)
-    rich.update({"texture": False, "pbr": False})   # печатиме еднобојно: поевтино и побрзо
+    rich.update({"texture": False, "pbr": False, "face_limit": TRIPO_FACE_LIMIT})   # печатиме еднобојно: поевтино и побрзо
     if extra:
         rich.update(extra)
     variants = [rich, dict(payload_base)]            # ако параметрите се одбијат, пробај основно барање
@@ -886,7 +886,8 @@ def simple_fallback_mesh(text: str, height: float):
 
 
 # ---------------------------------------------------------------- поправка на мрежа
-MAX_FACES = _int_env("MAX_FACES", 250000)
+MAX_FACES = _int_env("MAX_FACES", 80000)
+TRIPO_FACE_LIMIT = _int_env("TRIPO_FACE_LIMIT", 60000)
 
 
 def repair_mesh(mesh):
