@@ -330,12 +330,17 @@ def dims_report(extents, req) -> dict:
 
 
 def _swap_xy_if_better(mesh, req):
-    """Ако AI ги заменил ширината и длабочината, ротирај 90° околу Z."""
+    """Ако ширината и длабочината се заменети, ротирај 90° околу Z.
+    Се споредува ОДНОСОТ ширина/длабочина (не апсолутните мерки), за да работи и пред скалирање
+    (Tripo моделите доаѓаат во големина ~1 единица)."""
     if req[0] is None or req[1] is None:
         return mesh
     e = mesh.extents
-    now = abs(e[0] - req[0]) + abs(e[1] - req[1])
-    swapped = abs(e[1] - req[0]) + abs(e[0] - req[1])
+    if e[0] <= 1e-9 or e[1] <= 1e-9:
+        return mesh
+    want = math.log(req[0] / req[1])
+    now = abs(math.log(e[0] / e[1]) - want)
+    swapped = abs(math.log(e[1] / e[0]) - want)
     if swapped + 1e-6 < now:
         mesh.apply_transform(trimesh.transformations.rotation_matrix(math.pi / 2, [0, 0, 1]))
     return mesh
