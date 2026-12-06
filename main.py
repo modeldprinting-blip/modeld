@@ -71,7 +71,7 @@ from pydantic import BaseModel
 import auth
 import cad_engine as cad
 
-VERSION = "5.3"
+VERSION = "5.4"
 
 # ---------------------------------------------------------------- конфигурација
 DATA_DIR = os.environ.get("DATA_DIR", ".")
@@ -475,9 +475,10 @@ def build_checks(assess: dict, slicer_ok: bool, supports_n: int, dims, is_fallba
 
 def build_result(*, model_id, ai_data, grams_ref, print_time_str, dims, watertight, slicer_ok, slicer_err,
                  supports, is_fallback, assess, tripo_prompt="", attempts=1, note="", dim_report=None,
-                 mode="tripo", support_info=None, support_discs=None, print_dims=None, rotated="") -> dict:
-    support_discs = support_discs or []
-    sup_n = len(supports) + len(support_discs)
+                 mode="tripo", support_info=None, support_cols=None, print_dims=None, rotated="",
+                 debug=None) -> dict:
+    support_cols = support_cols or []
+    sup_n = len(supports) + len(support_cols)
     mats = material_table(grams_ref)
     rec = ai_data.get("recommended_material")
     rec = rec if rec in MATERIALS else "PLA"
@@ -536,8 +537,9 @@ def build_result(*, model_id, ai_data, grams_ref, print_time_str, dims, watertig
             "support_pct": (support_info or {}).get("pct", 0) if sup_n else 0,
             "support_style": (support_info or {}).get("style", ""),
         },
-        "support_dz": (support_info or {}).get("dz", 0.2),
-        "support_discs": support_discs,
+        "support_cell": (support_info or {}).get("cell", 0),
+        "support_cols": support_cols,
+        "debug": debug or {},
         "tips": build_tips(assess, sup_n, support_info, mode),
         "checks": build_checks(assess, slicer_ok, sup_n, dims, is_fallback, slicer_err, dim_report, mode,
                                support_info),
@@ -831,25 +833,47 @@ GROQ_MODELS = [m.strip() for m in (os.environ.get("GROQ_MODELS") or
 _DEAD_MODELS: set = set()
 
 
+def _rate_limited(e: Exception) -> float:
+    """Ако грешката е лимит на брзина (429), колку секунди да се чека; инаку 0."""
+    msg = str(e).lower()
+    if "429" not in msg and "rate limit" not in msg and "rate_limit" not in msg:
+        return 0.0
+    m = re.search(r"try again in (?:(\d+)m)?([\d.]+)s", msg)
+    wait = (int(m.group(1) or 0) * 60 + float(m.group(2))) if m else 8.0
+    return min(max(wait, 1.0), 20.0)
+
+
 async def call_groq(history: list[dict], system: str | None = None, max_tokens: int = 2048,
-                    temperature: float = 0.2, timeout: int = 30) -> str:
+                    temperature: float = 0.2, timeout: int = 30, info: dict | None = None) -> str:
+    """Го пробува најдобриот модел; при лимит (429) чека и пробува ИСТИОТ модел пред да премине на послаб."""
     if system is None:
         system = SYSTEM_PROMPT + build_lessons_block(_LESSONS)
     messages = [{"role": "system", "content": system}] + history
     last_error = None
     for model_name in [m for m in GROQ_MODELS if m not in _DEAD_MODELS]:
-        try:
-            completion = await asyncio.wait_for(groq_client.chat.completions.create(
-                model=model_name, messages=messages, temperature=temperature, max_tokens=max_tokens
-            ), timeout=timeout)
-            content = (completion.choices[0].message.content or "").strip()
-            if content:
-                return content
-        except Exception as e:
-            last_error = f"{model_name}: {e}"
-            if "model_not_found" in str(e) or "decommission" in str(e).lower():
-                _DEAD_MODELS.add(model_name)   # не го пробувај повторно до рестарт
-            log("GROQ", "retry", last_error)
+        for _try in range(2):
+            try:
+                completion = await asyncio.wait_for(groq_client.chat.completions.create(
+                    model=model_name, messages=messages, temperature=temperature, max_tokens=max_tokens
+                ), timeout=timeout)
+                content = (completion.choices[0].message.content or "").strip()
+                if content:
+                    if info is not None:
+                        info["model"] = model_name
+                    return content
+                last_error = f"{model_name}: празен одговор"
+                break
+            except Exception as e:
+                last_error = f"{model_name}: {e}"
+                if "model_not_found" in str(e) or "decommission" in str(e).lower():
+                    _DEAD_MODELS.add(model_name)   # не го пробувај повторно до рестарт
+                    break
+                wait = _rate_limited(e)
+                log("GROQ", "retry", last_error[:300])
+                if wait and _try == 0:
+                    await asyncio.sleep(wait)
+                    continue
+                break
     raise RuntimeError(last_error or "Groq не врати одговор")
 
 
@@ -983,7 +1007,8 @@ async def cad_build(job, ai_data, history, req, model_id):
         job["attempt"] = attempt
         set_stage(job, "generate", "Прецизен CAD модел" + (f" (поправка {attempt - 1})" if attempt > 1 else ""))
         try:
-            raw = await call_groq(convo, system=system, max_tokens=8000, temperature=0.1, timeout=75)
+            ginfo = {}
+            raw = await call_groq(convo, system=system, max_tokens=8000, temperature=0.1, timeout=75, info=ginfo)
         except Exception as e:
             err = e
             attempts_log.append({"mode": "cad", "ok": False, "issues": ["groq_error"]})
@@ -1001,7 +1026,7 @@ async def cad_build(job, ai_data, history, req, model_id):
                 problems = ["the script took too long (too many booleans or loops); simplify it"]
             except Exception as e:
                 problems = [f"the script failed: {str(e)[:300]}"]
-        attempts_log.append({"mode": "cad", "ok": not problems, "issues": [p[:120] for p in problems],
+        attempts_log.append({"mode": "cad", "ok": not problems, "issues": [p[:160] for p in problems], "model": ginfo.get("model"),
                              "max_error_mm": (rep_ or {}).get("max_error_mm")})
         if mesh is not None and (best is None or len(problems) < len(best[3])):
             best = (mesh, rep_, code, problems)
@@ -1026,10 +1051,11 @@ async def cad_build(job, ai_data, history, req, model_id):
     return None, None, None, attempts_log, err or RuntimeError("CAD моделот не помина проверка")
 
 
-def fit_tripo_mesh(mesh, target_h, req):
-    """Tripo: ако има зададено ширина/длабочина -> собери во бараната кутија; инаку по висина."""
+def fit_tripo_mesh(mesh, target_h, req, exact=False):
+    """Tripo: ако има зададено ширина/длабочина -> собери во бараната кутија; инаку по висина.
+    exact=True (технички дел каде CAD не успеал): истегни точно на бараните мерки."""
     if req and (req[0] or req[1]):
-        mesh = cad.fit_to_dims(mesh, req)
+        mesh = cad.fit_to_dims(mesh, req, max_stretch=100.0 if exact else 0.12)
         max_xy = max(mesh.extents[0], mesh.extents[1])
         if max_xy > MAX_XY_MM or mesh.extents[2] > MAX_H_MM:
             mesh.apply_scale(min(MAX_XY_MM / max_xy, MAX_H_MM / mesh.extents[2]))
@@ -1081,78 +1107,53 @@ def repair_mesh(mesh):
 _slicer_sem = asyncio.Semaphore(1)
 
 
-SUPPORT_MAX_INSTANCES = _int_env("SUPPORT_MAX_INSTANCES", 14000)
+SUPPORT_MAX_INSTANCES = _int_env("SUPPORT_MAX_INSTANCES", 16000)
 
 
-def _merge_collinear(pts: list, z: float, cos_tol: float = 0.985) -> list:
-    """Полилинија -> најмалку отсечки (соседните речиси праволиниски се спојуваат)."""
-    out = []
-    ax, ay = pts[0]
-    bx, by = pts[1]
-    for cx, cy in pts[2:]:
-        ux, uy = bx - ax, by - ay
-        vx, vy = cx - bx, cy - by
-        nu, nv = math.hypot(ux, uy), math.hypot(vx, vy)
-        if nu > 1e-6 and nv > 1e-6 and (ux * vx + uy * vy) / (nu * nv) >= cos_tol:
-            bx, by = cx, cy
-            continue
-        out.append([ax, ay, z, bx, by, z])
-        ax, ay, bx, by = bx, by, cx, cy
-    out.append([ax, ay, z, bx, by, z])
-    return out
-
-
-def _layer_shapes(chains: list, z: float):
-    """Затворени кружни јамки (гранки на органски потпори) -> дискови [cx,cy,z,r]; останатото -> отсечки."""
-    discs, segs = [], []
-    for pts in chains:
-        if len(pts) < 2:
-            continue
-        if len(pts) >= 7:
-            arr = np.asarray(pts[:-1], dtype=float)
-            c = arr.mean(axis=0)
-            rs = np.hypot(arr[:, 0] - c[0], arr[:, 1] - c[1])
-            rm = float(rs.mean())
-            gap = math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1])
-            if rm > 0.3 and gap <= max(0.8, 0.35 * rm) and rs.max() <= 1.8 * max(rs.min(), 0.05):
-                discs.append([float(c[0]), float(c[1]), z, rm + 0.22])
-                continue
-        segs.extend(_merge_collinear(pts, z))
-    if discs and segs:   # линии целосно во диск (полнење на дебела гранка) не се гледаат
-        d = np.asarray(discs, dtype=float)
-        sg = np.asarray(segs, dtype=float)
-        def inside(xs, ys):
-            return ((xs[:, None] - d[None, :, 0]) ** 2 + (ys[:, None] - d[None, :, 1]) ** 2 <= d[None, :, 3] ** 2).any(axis=1)
-        keep = ~(inside(sg[:, 0], sg[:, 1]) & inside(sg[:, 3], sg[:, 4]))
-        segs = [segs[i] for i in np.nonzero(keep)[0]]
-    return discs, segs
+def _support_columns(seg: np.ndarray, layer_z: np.ndarray, layer_h: float, cell: float):
+    """Растеризира линиите на потпори во ќелии (cell × cell mm) по слој и ги спојува соседните слоеви
+    во вертикални столбови. seg: (N,5) [x1,y1,x2,y2,layer_idx]. Враќа (M,4) [cx, cy, z_bot, z_top]."""
+    d = np.hypot(seg[:, 2] - seg[:, 0], seg[:, 3] - seg[:, 1])
+    n = np.maximum(1, np.ceil(d / (cell * 0.5)).astype(np.int64)) + 1
+    idx = np.repeat(np.arange(len(seg)), n)
+    start = np.repeat(np.cumsum(n) - n, n)
+    t = (np.arange(len(idx)) - start) / np.repeat(n - 1, n)
+    xs = seg[idx, 0] + (seg[idx, 2] - seg[idx, 0]) * t
+    ys = seg[idx, 1] + (seg[idx, 3] - seg[idx, 1]) * t
+    ix = np.floor(xs / cell).astype(np.int64) + 100000
+    iy = np.floor(ys / cell).astype(np.int64) + 100000
+    li = seg[idx, 4].astype(np.int64)
+    key = np.unique((ix * 200000 + iy) * 100000 + li)
+    col = key // 100000
+    lay = key % 100000
+    # нов столб кога се менува ќелијата или има празнина поголема од 2 слоја
+    brk = np.ones(len(key), dtype=bool)
+    brk[1:] = (col[1:] != col[:-1]) | (lay[1:] - lay[:-1] > 2)
+    starts = np.nonzero(brk)[0]
+    ends = np.append(starts[1:], len(key)) - 1
+    c = col[starts]
+    cx = ((c // 200000) - 100000 + 0.5) * cell
+    cy = ((c % 200000) - 100000 + 0.5) * cell
+    zt = layer_z[lay[ends]]
+    zb = np.maximum(0.0, layer_z[lay[starts]] - layer_h)
+    return np.column_stack([cx, cy, zb, zt])
 
 
 def extract_support_segments(gcode_path: str, max_instances: int = 0):
-    """Потпорите од G-code за 3D прегледот (центар на плочата = 0,0):
-       segments [x1,y1,z1,x2,y2,z2] (прави линии, споени) и discs [cx,cy,z,r] (гранки на органски потпори).
-    Ако има премногу, се задржува секој N-ти слој. Враќа (segments, discs, stats)."""
+    """Потпорите од G-code за 3D прегледот (центар на плочата = 0,0), како вертикални столбови од ќелии
+    [cx, cy, z_bot, z_top] (големина на ќелија во stats["cell"]). Работи за мрежа, snug и органски потпори.
+    Враќа (columns, stats)."""
     max_instances = max_instances or SUPPORT_MAX_INSTANCES
-    layers = defaultdict(list)       # z -> листа на полилинии
-    chain = []
-    chain_z = None
+    segs = []
     cur_type = ""
     x = y = z = 0.0
     e = 0.0
     rel = False
     sup_e = 0.0
-
-    def flush():
-        nonlocal chain
-        if len(chain) >= 2:
-            layers[round(chain_z, 3)].append(chain)
-        chain = []
-
     with open(gcode_path, "r", errors="ignore") as f:
         for line in f:
             if line.startswith(";TYPE:"):
                 cur_type = line[6:].strip()
-                flush()
                 continue
             if line.startswith("M83"):
                 rel = True
@@ -1179,8 +1180,7 @@ def extract_support_segments(gcode_path: str, max_instances: int = 0):
             de = 0.0
             if ne is not None:
                 de = ne if rel else ne - e
-            if nz is not None and nz != z:
-                flush()
+            if nz is not None:
                 z = nz
             if nx is not None or ny is not None:
                 px, py = x, y
@@ -1188,38 +1188,30 @@ def extract_support_segments(gcode_path: str, max_instances: int = 0):
                 y = ny if ny is not None else y
                 if de > 0 and cur_type.startswith("Support"):
                     sup_e += de
-                    if not chain:
-                        chain_z = z
-                        chain.append((px - 150.0, py - 150.0))
-                    chain.append((x - 150.0, y - 150.0))
-                elif chain:
-                    flush()
-            elif de < 0 and chain:
-                flush()
+                    segs.append((px - 150.0, py - 150.0, x - 150.0, y - 150.0, z))
             if ne is not None and not rel:
                 e = ne
-    flush()
-
-    zs = sorted(layers)
+    grams = sup_e * math.pi * (1.75 / 2.0) ** 2 / 1000.0 * SLICER_REF_DENSITY
+    if not segs:
+        return [], {"g": round(grams, 1), "cell": 0, "layers": 0}
+    arr = np.asarray(segs, dtype=float)
+    zs, inv = np.unique(np.round(arr[:, 4], 3), return_inverse=True)
     layer_h = 0.2
     if len(zs) > 2:
-        d = np.diff(np.array(zs[1:]))
-        d = d[d > 0.01]
-        if len(d):
-            layer_h = float(np.median(d))
-    shaped = {zz: _layer_shapes(layers[zz], zz) for zz in zs}
-    total = sum(len(dd) + len(ss) for dd, ss in shaped.values())
-    k = max(1, math.ceil(total / max_instances)) if total else 1
-    discs, segs = [], []
-    for i, zz in enumerate(zs):
-        if i % k == 0:
-            dd, ss = shaped[zz]
-            discs.extend(dd)
-            segs.extend(ss)
-    grams = sup_e * math.pi * (1.75 / 2.0) ** 2 / 1000.0 * SLICER_REF_DENSITY
-    stats = {"g": round(grams, 1), "dz": round(layer_h * k, 3), "layers": len(zs)}
-    r1 = lambda v: round(float(v), 1)
-    return ([[r1(v) for v in sg] for sg in segs], [[r1(a), r1(b), r1(c), round(float(r), 2)] for a, b, c, r in discs], stats)
+        dd = np.diff(zs[1:])
+        dd = dd[dd > 0.01]
+        if len(dd):
+            layer_h = float(np.median(dd))
+    seg = np.column_stack([arr[:, :4], inv.astype(float)])
+    cols, cell = None, 1.0
+    for cell in (1.0, 1.4, 2.0, 2.8, 4.0):
+        cols = _support_columns(seg, zs, layer_h, cell)
+        if len(cols) <= max_instances:
+            break
+    if len(cols) > max_instances:
+        cols = cols[np.argsort(-(cols[:, 3] - cols[:, 2]))[:max_instances]]   # задржи ги највисоките
+    stats = {"g": round(grams, 1), "cell": cell, "layers": int(len(zs))}
+    return [[round(float(v), 1) for v in r] for r in cols], stats
 
 
 SLICER_TIMEOUT = _int_env("SLICER_TIMEOUT", 360)
@@ -1427,12 +1419,12 @@ async def finalize_model(job, mesh, model_id, ai_data, *, tripo_prompt, attempts
 
     set_stage(job, "slice", "PrusaSlicer")
     slicer_ok, grams, tstr, slicer_err, slicer_profile = await run_slicer(stl_path, gcode_path)
-    supports, support_discs, support_info = [], [], None
+    supports, support_cols, support_info = [], [], None
     if slicer_ok:
         try:
-            supports, support_discs, sst = await asyncio.to_thread(extract_support_segments, gcode_path)
+            support_cols, sst = await asyncio.to_thread(extract_support_segments, gcode_path)
             support_info = {"g": sst["g"], "pct": int(round(100.0 * sst["g"] / grams)) if grams > 0 else 0,
-                            "dz": sst["dz"], "style": slicer_profile}
+                            "cell": sst["cell"], "style": slicer_profile}
         except Exception as e:
             log("SUPPORTS", e)
     if not slicer_ok:
@@ -1449,8 +1441,10 @@ async def finalize_model(job, mesh, model_id, ai_data, *, tripo_prompt, attempts
         dims=design_dims, watertight=bool(mesh.is_watertight),
         slicer_ok=slicer_ok, slicer_err=slicer_err, supports=supports, is_fallback=is_fallback,
         assess=assess, tripo_prompt=tripo_prompt, attempts=max(1, len(attempts_log)), note=note,
-        dim_report=dim_rep, mode=mode, support_info=support_info, support_discs=support_discs,
+        dim_report=dim_rep, mode=mode, support_info=support_info, support_cols=support_cols,
         print_dims=[round(float(x), 1) for x in mesh.extents], rotated=rotated,
+        debug={"attempts": [{k: a.get(k) for k in ("mode", "ok", "issues", "model", "max_error_mm") if k in a}
+                            for a in (attempts_log or [])][-8:], "slicer_error": (slicer_err or "")[-200:]},
     )
     try:
         with open(os.path.join(MODELS_DIR, f"{model_id}.meta.json"), "w", encoding="utf-8") as f:
@@ -1476,7 +1470,8 @@ async def finalize_model(job, mesh, model_id, ai_data, *, tripo_prompt, attempts
     return result
 
 
-async def tripo_attempts(job, base_payload_fn, tripo_prompt, target_h, expect_flat, retries, model_id, req=None):
+async def tripo_attempts(job, base_payload_fn, tripo_prompt, target_h, expect_flat, retries, model_id, req=None,
+                         exact=False):
     """Генерира, поправа и оценува; повторува со подобрен опис ако проверката падне. Враќа (best, log)."""
     attempts_log = []
     best = None
@@ -1506,8 +1501,8 @@ async def tripo_attempts(job, base_payload_fn, tripo_prompt, target_h, expect_fl
             return best, attempts_log, e
 
         set_stage(job, "repair", "Поправка и проверка на мрежата")
-        mesh = fit_tripo_mesh(mesh, target_h, req)
         mesh = repair_mesh(mesh)
+        mesh = fit_tripo_mesh(mesh, target_h, req, exact)
         assess = assess_mesh(mesh.vertices, mesh.faces, bool(mesh.is_watertight), expect_flat)
         issue_ids = [i["id"] for i in assess["issues"]]
         attempts_log.append({"prompt": prompt, "ok": not assess["hard_fail"], "issues": issue_ids, "score": assess["score"]})
@@ -1555,7 +1550,7 @@ async def pipeline_text(job, ai_data, history, service_mode):
     if mesh is None and TRIPO_API_KEY:
         best, t_log, err = await tripo_attempts(
             job, lambda p: {"type": "text_to_model", "prompt": p}, tripo_prompt, target_h, expect_flat, MAX_RETRIES,
-            model_id, req)
+            model_id, req, exact=want_cad)
         attempts_log += t_log
         if best:
             mesh, assess, tripo_prompt = best
