@@ -2,6 +2,14 @@
 Model D — backend v5
 AI текст/слика -> 3D модел -> проверка и поправка -> слајсер (PrusaSlicer) -> цена.
 
+Нови работи во v5.2 (точни модели):
+  * Технички/функционални предмети (кутии, држачи, адаптери, куќишта...) одат на прецизен CAD (cad_engine.py):
+    Groq пишува код со помошни функции, серверот го извршува и ги мери надворешните димензии;
+    ако нешто не е точно, Groq добива точна порака за грешката и го поправа кодот (до CAD_MAX_FIXES пати).
+  * Успешните CAD скрипти се чуваат како примери, а грешките како предупредувања (DATA_DIR/cad_memory.json).
+  * Tripo (органски) модели се скалираат да собераат во бараните Ш × Д × В.
+  * Резултатот има проверка "Точни димензии" (бараше / добиено / отстапување).
+
 Нови работи во v5:
   * Задачи (jobs) со прогрес: /api/generate и /api/generate-image враќаат job_id, а /api/job/{id} го дава статусот.
   * Проверка на квалитет (quality gate) по секое генерирање + автоматски нов обид со подобрен опис.
@@ -60,8 +68,9 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 import auth
+import cad_engine as cad
 
-VERSION = "5.1"
+VERSION = "5.2"
 
 # ---------------------------------------------------------------- конфигурација
 DATA_DIR = os.environ.get("DATA_DIR", ".")
@@ -69,6 +78,7 @@ MODELS_DIR = os.path.join(DATA_DIR, "generated_models")
 ORDERS_PATH = os.path.join(DATA_DIR, "orders_database.jsonl")
 LEARN_LOG = os.path.join(DATA_DIR, "learning.jsonl")
 LESSONS_PATH = os.path.join(DATA_DIR, "lessons.json")
+CAD_MEMORY_PATH = os.path.join(DATA_DIR, "cad_memory.json")
 os.makedirs(MODELS_DIR, exist_ok=True)
 auth.init_db(os.path.join(DATA_DIR, "modeld.db"))
 
@@ -94,6 +104,7 @@ REQUIRE_LOGIN = (os.environ.get("REQUIRE_LOGIN_TO_GENERATE") or "") == "1"
 REQUIRE_LOGIN_ORDER = (os.environ.get("REQUIRE_LOGIN_TO_ORDER") or "") == "1"
 GOOGLE_CLIENT_ID = (os.environ.get("GOOGLE_CLIENT_ID") or "").strip()
 MAX_RETRIES = max(0, min(_int_env("MAX_RETRIES", 1), 2))
+CAD_MAX_FIXES = max(0, min(_int_env("CAD_MAX_FIXES", 3), 5))   # колку пати AI ја поправа CAD скриптата
 MODEL_TTL_DAYS = _int_env("MODEL_TTL_DAYS", 14)
 
 BED_MM = 300.0          # печатач 30 x 30 cm
@@ -401,7 +412,8 @@ def estimate_grams(volume_cm3: float) -> float:
     return max(round(volume_cm3 * SLICER_REF_DENSITY * 0.45, 1), 1.5)
 
 
-def build_checks(assess: dict, slicer_ok: bool, supports_n: int, dims, is_fallback: bool, slicer_err: str = "") -> list:
+def build_checks(assess: dict, slicer_ok: bool, supports_n: int, dims, is_fallback: bool, slicer_err: str = "",
+                 dim_report: dict | None = None, mode: str = "tripo") -> list:
     ids = {i["id"] for i in assess["issues"]}
     fits = max(dims[0], dims[1]) <= BED_MM and dims[2] <= BED_MM
     checks = [
@@ -419,6 +431,22 @@ def build_checks(assess: dict, slicer_ok: bool, supports_n: int, dims, is_fallba
          "detail": (f"Автоматски потпори ({supports_n} линии во прегледот)." if supports_n else
                     ("Не се потребни." if slicer_ok else "Непознато без слајсер."))},
     ]
+    if dim_report and dim_report.get("checked"):
+        req_s = " × ".join(f"{a['requested']:g}" for a in dim_report["axes"])
+        act_s = " × ".join(f"{a['actual']:g}" for a in dim_report["axes"])
+        axes_s = "×".join(a["axis"] for a in dim_report["axes"])
+        fits_box = all(a["actual"] <= a["requested"] + 0.5 for a in dim_report["axes"])
+        if dim_report["ok"]:
+            checks.insert(0, {"id": "dims", "label": "Точни димензии" + (" (CAD)" if mode == "cad" else ""), "ok": True,
+                              "detail": f"Бараше {req_s} mm ({axes_s}), добиено {act_s} mm "
+                                        f"(отстапување до {dim_report['max_error_mm']} mm)."})
+        elif mode != "cad" and fits_box:
+            checks.insert(0, {"id": "dims", "label": "Димензии (собира во бараната големина)", "ok": None,
+                              "detail": f"Бараше до {req_s} mm ({axes_s}), добиено {act_s} mm. Органскиот облик е скалиран "
+                                        "без деформирање; за точни мерки на секоја оска опиши го како технички дел."})
+        else:
+            checks.insert(0, {"id": "dims", "label": "Точни димензии", "ok": False,
+                              "detail": f"Бараше {req_s} mm ({axes_s}), добиено {act_s} mm. Провери пред нарачка."})
     if is_fallback:
         checks.insert(0, {"id": "fallback", "label": "AI генераторот", "ok": False,
                           "detail": "Не успеа. Ова е упростен облик, не она што го опиша."})
@@ -426,7 +454,8 @@ def build_checks(assess: dict, slicer_ok: bool, supports_n: int, dims, is_fallba
 
 
 def build_result(*, model_id, ai_data, grams_ref, print_time_str, dims, watertight, slicer_ok, slicer_err,
-                 supports, is_fallback, assess, tripo_prompt="", attempts=1, note="") -> dict:
+                 supports, is_fallback, assess, tripo_prompt="", attempts=1, note="", dim_report=None,
+                 mode="tripo") -> dict:
     mats = material_table(grams_ref)
     rec = ai_data.get("recommended_material")
     rec = rec if rec in MATERIALS else "PLA"
@@ -475,8 +504,12 @@ def build_result(*, model_id, ai_data, grams_ref, print_time_str, dims, watertig
             "attempts": attempts,
             "overhang_pct": assess.get("overhang_pct", 0.0),
             "dimensions_mm": [round(float(x), 1) for x in dims],
+            "requested_dims_mm": (dim_report or {}).get("requested"),
+            "dims_ok": (dim_report or {}).get("ok"),
+            "dims_max_error_mm": (dim_report or {}).get("max_error_mm"),
+            "generator": mode,
         },
-        "checks": build_checks(assess, slicer_ok, len(supports), dims, is_fallback, slicer_err),
+        "checks": build_checks(assess, slicer_ok, len(supports), dims, is_fallback, slicer_err, dim_report, mode),
     }
 
 
@@ -654,16 +687,23 @@ SYSTEM_PROMPT = """
 }
 
 Ако СЕ е јасно и физички возможно за печатење, одлучи кој генератор е подобар:
-- Користи `"mode": "tripo"` за 95% од предметите: СЕКОЈ реален, ергономски, уметнички, органски или детален објект.
-- Користи `"mode": "cad"` ИСКЛУЧИВО за наједноставна геометрија од 1 форма: обичен прстен, цилиндар, коцка, рамна плочка, цевка, конус.
+- `"mode": "cad"` (ТОЧНИ мерки до милиметар) за СЕКОЈ функционален, технички или геометриски предмет каде мерките се важни:
+  кутии и садови, органајзери, држачи, носачи, куки, сталажи, адаптери, подлошки, дистанцери, капаци, куќишта за електроника,
+  саксии, чаши, прстени, цевки, плочки, копчиња, табли со дупки, рачки, делови што треба да се вклопат со нешто друго.
+- `"mode": "tripo"` за органски/уметнички облици каде изгледот е поважен од мерките: животни, луѓе, ликови, фигури,
+  скулптури, маски, змејови, растенија, декорации со сложени облини.
+- Ако не си сигурен, а корисникот дал повеќе од една мерка (Ш × Д × В) или спомнал дупки/штрафови/вклопување -> "cad".
 
 КРИТИЧНИ ПРАВИЛА ЗА `tripo_prompt`:
 - Дури и ако корисникот напише долг текст со барања за STEP фајлови, технички цртежи или милиметри, во `tripo_prompt` НИКОГАШ не ги вклучувај тие зборови и НИКОГАШ не ставај бројки!
 - `tripo_prompt` МОРА да го именува точниот предмет од првата порака на корисникот (пр. куче, змеј, маска), преведен на англиски. НИКОГАШ генерички збор како "object" или "item". Не го губи предметот кога корисникот само одговара со димензии.
 - НИКОГАШ не користи зборови "flat", "silhouette", "plate", "relief", "plaque", "2D" освен ако корисникот изречно бара рамна плочка. Објектот мора да е полн 3D волумен со вистинска длабочина.
 - Напиши САМО краток, чист визуелен опис на самиот 3D објект во 10-20 зборови на англиски.
-- Во `cad_script` напиши ИСКЛУЧИВО краток, 100% валиден Python код со `trimesh` кој ја дефинира `final_mesh`.
 - Во `target_height_mm` стави ја висината во милиметри (минимум 15.0, максимум 220.0).
+- Во `dims_mm` стави ги ТОЧНИТЕ надворешни мерки што ги дал корисникот во mm: x = ширина, y = длабочина, z = висина.
+  Претвори cm во mm (5 cm = 50). За мерка што корисникот НЕ ја дал стави null (не измислувај).
+- Во `cad_brief` (само за mode "cad") напиши на англиски технички опис на делот: секоја карактеристика со големина во mm
+  (дебелина на ѕид, дупки и нивен дијаметар/позиција, прегради, заоблување). Ако корисникот не дал дебелина на ѕид, земи 2 mm.
 - Во `wants_flat` стави true САМО ако предметот по природа е рамен (подлошка, плочка, значка, држач за картичка); инаку false.
 
 Врати JSON со ТОЧНО овие имиња на полиња:
@@ -685,8 +725,9 @@ SYSTEM_PROMPT = """
   },
   "tripo_prompt": "A full 3D volumetric printable figure, clean geometry, no floating parts, untextured white clay model, standing on a small round base: [краток визуелен опис на англиски]",
   "target_height_mm": 100.0,
+  "dims_mm": {"x": 80.0, "y": 60.0, "z": 100.0},
   "wants_flat": false,
-  "cad_script": "final_mesh = trimesh.creation.box(extents=[80.0, 80.0, 100.0])"
+  "cad_brief": "Open-top box 80x60x100 mm, 2 mm walls, 2 mm floor, 3 mm rounded vertical corners."
 }
 Одговори ИСКЛУЧИВО со валиден JSON објект, без никаков дополнителен текст пред или после него.
 """
@@ -759,15 +800,17 @@ GROQ_MODELS = [m.strip() for m in (os.environ.get("GROQ_MODELS") or
 _DEAD_MODELS: set = set()
 
 
-async def call_groq(history: list[dict]) -> str:
-    system = SYSTEM_PROMPT + build_lessons_block(_LESSONS)
+async def call_groq(history: list[dict], system: str | None = None, max_tokens: int = 2048,
+                    temperature: float = 0.2, timeout: int = 30) -> str:
+    if system is None:
+        system = SYSTEM_PROMPT + build_lessons_block(_LESSONS)
     messages = [{"role": "system", "content": system}] + history
     last_error = None
     for model_name in [m for m in GROQ_MODELS if m not in _DEAD_MODELS]:
         try:
             completion = await asyncio.wait_for(groq_client.chat.completions.create(
-                model=model_name, messages=messages, temperature=0.2, max_tokens=2048
-            ), timeout=30)
+                model=model_name, messages=messages, temperature=temperature, max_tokens=max_tokens
+            ), timeout=timeout)
             content = (completion.choices[0].message.content or "").strip()
             if content:
                 return content
@@ -857,24 +900,6 @@ def scale_to_target(mesh, target_height_mm: float):
 
 
 # ---------------------------------------------------------------- CAD (параметарски)
-_B = __builtins__ if isinstance(__builtins__, dict) else vars(__builtins__)
-SAFE_BUILTINS = {n: _B[n] for n in ["abs", "min", "max", "sum", "len", "range", "float", "int", "round", "list", "tuple", "enumerate", "zip", "pow"]}
-FORBIDDEN = re.compile(r"__|import|open\s*\(|eval|exec|compile|getattr|setattr|globals|locals|\bos\b|\bsys\b|subprocess|environ|input\s*\(", re.I)
-
-
-def run_cad_script(cad_script: str):
-    if len(cad_script) > 4000 or FORBIDDEN.search(cad_script):
-        raise RuntimeError("CAD скриптата содржи забранети команди.")
-    g = {"__builtins__": SAFE_BUILTINS, "trimesh": trimesh, "np": np, "numpy": np, "math": math}
-    exec(cad_script, g)
-    if "final_mesh" in g:
-        return g["final_mesh"]
-    for val in reversed(list(g.values())):
-        if isinstance(val, (trimesh.Trimesh, trimesh.Scene)):
-            return val
-    raise RuntimeError("CAD скриптата не врати 3D објект.")
-
-
 def simple_fallback_mesh(text: str, height: float):
     h = min(max(height, MIN_H_MM), 200.0)
     t = text.lower()
@@ -883,6 +908,102 @@ def simple_fallback_mesh(text: str, height: float):
     if any(k in t for k in ("cilindar", "цилиндар", "casa", "чаша")):
         return trimesh.creation.cylinder(radius=h * 0.4, height=h)
     return trimesh.creation.box(extents=[h, h * 0.6, max(h * 0.3, 10.0)])
+
+
+# ---------------------------------------------------------------- ТОЧЕН CAD: AI пишува код -> проверка на мерки -> AI поправа
+_CAD_MEM = cad.CadMemory(CAD_MEMORY_PATH)
+
+CAD_SYSTEM = """You are a senior parametric CAD engineer for 3D printing (FDM, 0.4 mm nozzle).
+Write Python code that builds the requested part with EXACT millimetre dimensions,
+using ONLY these helper functions (already defined, do NOT import anything):
+
+""" + cad.HELPER_DOC + """
+RULES
+1. Put every requested dimension in a variable at the top (W, D, H, wall, ...) and build from those variables.
+2. The OUTER bounding box of final_mesh must equal the requested X x Y x Z exactly. Nothing may stick out beyond it.
+3. Cutters (holes, pockets) must extend at least 1 mm past the faces they cut (no coplanar faces).
+4. One connected solid that rests on z = 0. No floating parts. Minimum wall 1.6 mm, minimum feature 1 mm.
+5. Keep it printable: flat bottom, avoid overhangs > 45 degrees where possible.
+6. Approximate complex details with simple primitives; robustness beats detail.
+7. Assign the result to final_mesh. At most 120 lines.
+Reply with ONE ```python code block and nothing else."""
+
+
+def _dims_line(req) -> str:
+    parts = [f"{a} = {v} mm" for a, v in zip(("X (width)", "Y (depth)", "Z (height)"), req) if v]
+    return ", ".join(parts) if parts else "not given (choose sensible sizes)"
+
+
+async def _run_cad(code: str):
+    return await asyncio.wait_for(asyncio.to_thread(cad.run_script, code), timeout=25)
+
+
+async def cad_build(job, ai_data, history, req, model_id):
+    """AI пишува CAD код, серверот го извршува и ги проверува мерките; при грешка AI добива точна порака и поправа.
+    Враќа (mesh, report, code, attempts_log, err)."""
+    user_text = " | ".join(m["content"] for m in history if m["role"] == "user")[-1200:]
+    brief = str(ai_data.get("cad_brief") or ai_data.get("tripo_prompt") or user_text)[:800]
+    system = CAD_SYSTEM + _CAD_MEM.prompt_block(brief)
+    convo = [{"role": "user", "content":
+              f"Customer request (may be Macedonian): {user_text}\n\nTechnical brief: {brief}\n\n"
+              f"Requested outer dimensions: {_dims_line(req)}.\nWrite the code."}]
+    attempts_log, best, err = [], None, None
+    for attempt in range(1, CAD_MAX_FIXES + 2):
+        job["attempt"] = attempt
+        set_stage(job, "generate", "Прецизен CAD модел" + (f" (поправка {attempt - 1})" if attempt > 1 else ""))
+        try:
+            raw = await call_groq(convo, system=system, max_tokens=8000, temperature=0.1, timeout=75)
+        except Exception as e:
+            err = e
+            attempts_log.append({"mode": "cad", "ok": False, "issues": ["groq_error"]})
+            break
+        code = cad.extract_code(raw)
+        problems, mesh, rep_ = [], None, None
+        if not code:
+            problems = ["no python code block was found in your reply"]
+        else:
+            try:
+                mesh = await _run_cad(code)
+                mesh = repair_mesh(mesh)
+                mesh, problems, rep_ = cad.validate(mesh, req, MAX_XY_MM, MAX_H_MM)
+            except asyncio.TimeoutError:
+                problems = ["the script took too long (too many booleans or loops); simplify it"]
+            except Exception as e:
+                problems = [f"the script failed: {str(e)[:300]}"]
+        attempts_log.append({"mode": "cad", "ok": not problems, "issues": [p[:120] for p in problems],
+                             "max_error_mm": (rep_ or {}).get("max_error_mm")})
+        if mesh is not None and (best is None or len(problems) < len(best[3])):
+            best = (mesh, rep_, code, problems)
+        if not problems:
+            _CAD_MEM.add_example(brief, req, code)
+            log(model_id, "CAD OK", f"обид {attempt}", (rep_ or {}).get("max_error_mm"))
+            return mesh, rep_, code, attempts_log, None
+        for p in problems:
+            _CAD_MEM.add_error(p)
+        log(model_id, "CAD FIX", attempt, problems)
+        convo = convo[:1] + [
+            {"role": "assistant", "content": f"```python\n{code[:6000]}\n```" if code else raw[:2000]},
+            {"role": "user", "content": "The server ran your code and found these problems:\n- " + "\n- ".join(problems) +
+             f"\nRequested outer dimensions: {_dims_line(req)}.\nFix the code. Reply with ONE ```python block."},
+        ]
+    if best:
+        mesh, rep_, code, problems = best
+        # прифати само ако единствениот проблем е мала грешка во мерките (под 2 mm), а моделот е затворен и цел
+        only_dims = all(p.startswith("wrong outer dimensions") for p in problems)
+        if only_dims and rep_ and rep_.get("max_error_mm", 99) <= 2.0 and mesh.is_watertight:
+            return mesh, rep_, code, attempts_log, None
+    return None, None, None, attempts_log, err or RuntimeError("CAD моделот не помина проверка")
+
+
+def fit_tripo_mesh(mesh, target_h, req):
+    """Tripo: ако има зададено ширина/длабочина -> собери во бараната кутија; инаку по висина."""
+    if req and (req[0] or req[1]):
+        mesh = cad.fit_to_dims(mesh, req)
+        max_xy = max(mesh.extents[0], mesh.extents[1])
+        if max_xy > MAX_XY_MM or mesh.extents[2] > MAX_H_MM:
+            mesh.apply_scale(min(MAX_XY_MM / max_xy, MAX_H_MM / mesh.extents[2]))
+        return mesh
+    return scale_to_target(mesh, target_h)
 
 
 # ---------------------------------------------------------------- поправка на мрежа
@@ -1086,7 +1207,7 @@ def friendly_error(e: Exception) -> str:
 
 
 async def finalize_model(job, mesh, model_id, ai_data, *, tripo_prompt, attempts_log, user_text, is_fallback,
-                         expect_flat, assess=None, note=""):
+                         expect_flat, assess=None, note="", req=None, mode="tripo"):
     """Центрирање, STL, слајсер, потпори, резултат, дневник за учење."""
     stl_path = os.path.join(MODELS_DIR, f"{model_id}_verified.stl")
     gcode_path = os.path.join(MODELS_DIR, f"{model_id}.gcode")
@@ -1101,6 +1222,7 @@ async def finalize_model(job, mesh, model_id, ai_data, *, tripo_prompt, attempts
         -mesh.bounds[0][2],
     ])
     mesh.export(stl_path)
+    dim_rep = cad.dims_report(mesh.extents, req or [None, None, None])
     if assess is None:
         assess = assess_mesh(mesh.vertices, mesh.faces, bool(mesh.is_watertight), expect_flat)
 
@@ -1126,6 +1248,7 @@ async def finalize_model(job, mesh, model_id, ai_data, *, tripo_prompt, attempts
         dims=[round(float(x), 1) for x in mesh.extents], watertight=bool(mesh.is_watertight),
         slicer_ok=slicer_ok, slicer_err=slicer_err, supports=supports, is_fallback=is_fallback,
         assess=assess, tripo_prompt=tripo_prompt, attempts=max(1, len(attempts_log)), note=note,
+        dim_report=dim_rep, mode=mode,
     )
     try:
         with open(os.path.join(MODELS_DIR, f"{model_id}.meta.json"), "w", encoding="utf-8") as f:
@@ -1144,13 +1267,14 @@ async def finalize_model(job, mesh, model_id, ai_data, *, tripo_prompt, attempts
     final_ok = (not assess["hard_fail"]) and not is_fallback and slicer_ok
     record_generation({
         "id": model_id, "kind": job["kind"], "user_text": (user_text or "")[:300], "tripo_prompt": tripo_prompt,
+        "mode": mode, "dims_ok": dim_rep.get("ok"), "dims_max_error_mm": dim_rep.get("max_error_mm"),
         "ok": final_ok, "score": assess["score"], "fallback": is_fallback, "slicer_ok": slicer_ok,
         "attempts_log": attempts_log, "rating": None,
     })
     return result
 
 
-async def tripo_attempts(job, base_payload_fn, tripo_prompt, target_h, expect_flat, retries, model_id):
+async def tripo_attempts(job, base_payload_fn, tripo_prompt, target_h, expect_flat, retries, model_id, req=None):
     """Генерира, поправа и оценува; повторува со подобрен опис ако проверката падне. Враќа (best, log)."""
     attempts_log = []
     best = None
@@ -1180,7 +1304,7 @@ async def tripo_attempts(job, base_payload_fn, tripo_prompt, target_h, expect_fl
             return best, attempts_log, e
 
         set_stage(job, "repair", "Поправка и проверка на мрежата")
-        mesh = scale_to_target(mesh, target_h)
+        mesh = fit_tripo_mesh(mesh, target_h, req)
         mesh = repair_mesh(mesh)
         assess = assess_mesh(mesh.vertices, mesh.faces, bool(mesh.is_watertight), expect_flat)
         issue_ids = [i["id"] for i in assess["issues"]]
@@ -1204,6 +1328,9 @@ async def pipeline_text(job, ai_data, history, service_mode):
         target_h = float(ai_data.get("target_height_mm") or 80.0)
     except (TypeError, ValueError):
         target_h = 80.0
+    req = cad.clean_dims(ai_data.get("dims_mm"), MAX_XY_MM, MAX_H_MM)
+    if req[2] is None and ai_data.get("target_height_mm"):
+        req[2] = round(min(max(target_h, MIN_H_MM), MAX_H_MM), 2)
     expect_flat = bool(ai_data.get("wants_flat"))
     set_stage(job, "understand", "Подготовка на описот")
     # научените зборови се само совет за Groq; автоматски се бришат само основните (flat, silhouette...), за да не се избрише предметот
@@ -1212,39 +1339,36 @@ async def pipeline_text(job, ai_data, history, service_mode):
         tripo_prompt = ("3D printable solid model, clean geometry, white clay: " + user_text)[:300]
 
     is_pure_cad = any(k in full_user for k in PURE_CAD_KEYWORDS) and len(full_user) < 90
-    use_tripo = bool(TRIPO_API_KEY) and (ai_data.get("mode") == "tripo" or not is_pure_cad)
+    want_cad = ai_data.get("mode") == "cad" or is_pure_cad or not TRIPO_API_KEY
 
-    mesh, assess, is_fallback, attempts_log, note = None, None, False, [], ""
-    if use_tripo:
-        best, attempts_log, err = await tripo_attempts(
-            job, lambda p: {"type": "text_to_model", "prompt": p}, tripo_prompt, target_h, expect_flat, MAX_RETRIES, model_id)
+    mesh, assess, is_fallback, attempts_log, note, mode = None, None, False, [], "", "tripo"
+    if want_cad:
+        mesh, _rep, _code, attempts_log, err = await cad_build(job, ai_data, history, req, model_id)
+        if mesh is not None:
+            mode = "cad"
+        else:
+            log(model_id, "CAD -> TRIPO", err)
+            if TRIPO_API_KEY:
+                note = "Прецизниот CAD модел не успеа, па е користен AI облик скалиран на твоите мерки."
+    if mesh is None and TRIPO_API_KEY:
+        best, t_log, err = await tripo_attempts(
+            job, lambda p: {"type": "text_to_model", "prompt": p}, tripo_prompt, target_h, expect_flat, MAX_RETRIES,
+            model_id, req)
+        attempts_log += t_log
         if best:
             mesh, assess, tripo_prompt = best
             if assess["hard_fail"]:
-                note = "⚠ Проверката на обликот не помина целосно, прегледај го моделот пред да нарачаш."
-        else:
-            is_fallback = True
+                note = (note + " ⚠ Проверката на обликот не помина целосно, прегледај го моделот пред да нарачаш.").strip()
     if mesh is None:
-        set_stage(job, "generate", "Параметарски модел")
-        legit_cad = (not use_tripo) and (ai_data.get("mode") == "cad" or is_pure_cad)
-        script = (ai_data.get("cad_script") or ai_data.get("script") or ai_data.get("code") or "").strip()
-        if script:
-            try:
-                mesh = run_cad_script(script)
-            except Exception:
-                log(model_id, "CAD FALLBACK", traceback.format_exc()[-300:])
-        if mesh is None:
-            mesh = simple_fallback_mesh(full_user, target_h)
-            legit_cad = False
-        is_fallback = not legit_cad
-        if isinstance(mesh, trimesh.Scene):
-            mesh = trimesh.util.concatenate(tuple(mesh.geometry.values()))
-        mesh = repair_mesh(mesh)
+        set_stage(job, "generate", "Упростен облик")
+        mesh = repair_mesh(simple_fallback_mesh(full_user, target_h))
+        is_fallback = True
         assess = None
     if ai_data.get("note"):
         note = (str(ai_data["note"])[:200] + " " + note).strip()
     return await finalize_model(job, mesh, model_id, ai_data, tripo_prompt=tripo_prompt, attempts_log=attempts_log,
-                                user_text=user_text, is_fallback=is_fallback, expect_flat=expect_flat, assess=assess, note=note)
+                                user_text=user_text, is_fallback=is_fallback, expect_flat=expect_flat or mode == "cad",
+                                assess=assess, note=note, req=req, mode=mode)
 
 
 async def pipeline_image(job, img_bytes, ftype, ctype, material, height):

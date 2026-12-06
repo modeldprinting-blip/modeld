@@ -1,7 +1,7 @@
-MODEL D v5 — ПОСТАВУВАЊЕ (околу 15 минути)
+MODEL D v5.2 — ПОСТАВУВАЊЕ (околу 15 минути)
 
 1) BACKEND (GitHub репото што го гледа Railway)
-   Замени ги: main.py, Dockerfile, requirements.txt   (имињата мора да се точно такви)
+   Замени ги: main.py, cad_engine.py, Dockerfile, requirements.txt   (имињата мора да се точно такви)
    Railway -> Variables:
      GROQ_API_KEY, TRIPO_API_KEY      задолжително
      PORT=8000
@@ -24,3 +24,8 @@ MODEL D v5 — ПОСТАВУВАЊЕ (околу 15 минути)
    проверки (сите со ✓), цена. Ако слајсерот не успее, пишува точна причина.
 
 ЛОКАЛНО: uvicorn main:app --port 8000, па index.html?api=http://localhost:8000
+
+ТОЧНИ МОДЕЛИ (v5.2)
+   Тест:  Кутија за шрафови 120 x 80 x 40 mm со 4 прегради, ѕид 2 mm
+   Очекувано: Генератор = "Прецизен CAD", проверка "Точни димензии" ✓ (отстапување под 0.5 mm).
+   CAD_MAX_FIXES=3   (опционално) колку пати AI сам ја поправа CAD скриптата
