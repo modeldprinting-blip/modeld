@@ -1126,6 +1126,7 @@ async def run_slicer(stl_path: str, gcode_path: str):
         "--bed-shape", "0x0,300x0,300x300,0x300", "--max-print-height", "300",
         "--support-material", "--support-material-auto",
         "--layer-height", "0.2", "--fill-density", "20%",
+        "--filament-diameter", "1.75", "--filament-density", str(SLICER_REF_DENSITY),   # без густина слајсерот враќа 0 g
         "-o", gcode_path, stl_path,
     ]
     if not os.environ.get("DISPLAY") and shutil.which("xvfb-run"):
