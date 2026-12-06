@@ -398,6 +398,58 @@ def fit_to_dims(mesh, req, max_stretch: float = 0.12):
     return mesh
 
 
+# ------------------------------------------------------------------ ориентација за печатење
+def _rot(axis: str, deg: float):
+    a = math.radians(deg)
+    c, s_ = round(math.cos(a)), round(math.sin(a))
+    if axis == "x":
+        return np.array([[1, 0, 0], [0, c, -s_], [0, s_, c]], dtype=float)
+    return np.array([[c, 0, s_], [0, 1, 0], [-s_, 0, c]], dtype=float)
+
+
+ORIENTATIONS = [("x180", _rot("x", 180)), ("x90", _rot("x", 90)), ("x-90", _rot("x", -90)),
+                ("y90", _rot("y", 90)), ("y-90", _rot("y", -90))]
+ORIENT_LABEL = {"x180": "наопаку", "x90": "на страна", "x-90": "на страна", "y90": "на страна", "y-90": "на страна"}
+
+
+def overhang_metrics(v, f):
+    """(површина на надвиси под 45° што не лежат на плочата, површина што лежи на плочата) во mm²."""
+    tri = v[f]
+    n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    a2 = np.linalg.norm(n, axis=1)
+    area = a2 / 2.0
+    nz = np.where(a2 > 1e-12, n[:, 2] / np.where(a2 > 1e-12, a2, 1.0), 0.0)
+    zmin = float(v[:, 2].min())
+    over = (nz < -0.7071) & (tri[:, :, 2].min(axis=1) > zmin + 0.6)
+    bed = (nz < -0.99) & (tri[:, :, 2].max(axis=1) < zmin + 0.05)
+    return float(area[over].sum()), float(area[bed].sum())
+
+
+def orient_for_print(mesh, max_xy: float, max_z: float, min_gain: float = 0.3, min_area: float = 40.0):
+    """Ги проба 6-те положби (по 90°) и ја избира онаа со најмалку надвиси (па најголем контакт со плочата).
+    Врти само ако заштедата е барем 30%. Враќа (mesh, име_на_ротација или "")."""
+    v = np.asarray(mesh.vertices, dtype=float)
+    f = np.asarray(mesh.faces, dtype=int)
+    base_o, base_b = overhang_metrics(v, f)
+    if base_o < min_area:
+        return mesh, ""
+    best = ("", base_o, base_b, None)
+    for name, R in ORIENTATIONS:
+        v2 = v @ R.T
+        ext = v2.max(axis=0) - v2.min(axis=0)
+        if max(ext[0], ext[1]) > max_xy or ext[2] > max_z:
+            continue
+        o, b = overhang_metrics(v2, f)
+        if (o, -b) < (best[1] - 1e-6, -best[2]):
+            best = (name, o, b, R)
+    if best[0] and best[1] <= (1.0 - min_gain) * base_o:
+        T = np.eye(4)
+        T[:3, :3] = best[3]
+        mesh.apply_transform(T)
+        return mesh, best[0]
+    return mesh, ""
+
+
 # ------------------------------------------------------------------ учење (примери и грешки)
 _WORD = re.compile(r"[a-zа-шѓѕјљњќџ0-9]+", re.I)
 

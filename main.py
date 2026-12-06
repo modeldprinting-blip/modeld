@@ -64,6 +64,7 @@ except Exception:
 from groq import AsyncGroq
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -149,6 +150,7 @@ else:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+app.add_middleware(GZipMiddleware, minimum_size=1500)
 app.mount("/models", StaticFiles(directory=MODELS_DIR), name="models")
 
 groq_client = AsyncGroq(api_key=GROQ_API_KEY) if GROQ_API_KEY else None
@@ -415,7 +417,7 @@ def estimate_grams(volume_cm3: float) -> float:
 STYLE_LABEL = {"organic": "органски (дрво)", "snug": "прилепени (snug)", "basic": "мрежа"}
 
 
-def build_tips(assess: dict, supports: list, support_info: dict | None, mode: str) -> list:
+def build_tips(assess: dict, supports, support_info: dict | None, mode: str) -> list:
     tips = []
     pct = (support_info or {}).get("pct", 0) if supports else 0
     if pct >= 30:
@@ -473,7 +475,9 @@ def build_checks(assess: dict, slicer_ok: bool, supports_n: int, dims, is_fallba
 
 def build_result(*, model_id, ai_data, grams_ref, print_time_str, dims, watertight, slicer_ok, slicer_err,
                  supports, is_fallback, assess, tripo_prompt="", attempts=1, note="", dim_report=None,
-                 mode="tripo", support_info=None) -> dict:
+                 mode="tripo", support_info=None, support_discs=None, print_dims=None, rotated="") -> dict:
+    support_discs = support_discs or []
+    sup_n = len(supports) + len(support_discs)
     mats = material_table(grams_ref)
     rec = ai_data.get("recommended_material")
     rec = rec if rec in MATERIALS else "PLA"
@@ -526,13 +530,16 @@ def build_result(*, model_id, ai_data, grams_ref, print_time_str, dims, watertig
             "dims_ok": (dim_report or {}).get("ok"),
             "dims_max_error_mm": (dim_report or {}).get("max_error_mm"),
             "generator": mode,
-            "support_g": (support_info or {}).get("g", 0.0) if supports else 0.0,
-            "support_pct": (support_info or {}).get("pct", 0) if supports else 0,
+            "print_dims_mm": print_dims or [round(float(x), 1) for x in dims],
+            "print_rotated": rotated,
+            "support_g": (support_info or {}).get("g", 0.0) if sup_n else 0.0,
+            "support_pct": (support_info or {}).get("pct", 0) if sup_n else 0,
             "support_style": (support_info or {}).get("style", ""),
         },
         "support_dz": (support_info or {}).get("dz", 0.2),
-        "tips": build_tips(assess, supports, support_info, mode),
-        "checks": build_checks(assess, slicer_ok, len(supports), dims, is_fallback, slicer_err, dim_report, mode,
+        "support_discs": support_discs,
+        "tips": build_tips(assess, sup_n, support_info, mode),
+        "checks": build_checks(assess, slicer_ok, sup_n, dims, is_fallback, slicer_err, dim_report, mode,
                                support_info),
     }
 
@@ -1074,20 +1081,78 @@ def repair_mesh(mesh):
 _slicer_sem = asyncio.Semaphore(1)
 
 
-def extract_support_segments(gcode_path: str, max_segments: int = 9000):
-    """Потпорите од G-code: линии [x1,y1,z1,x2,y2,z2] (центар на плочата = 0,0) и статистика.
-    Ако има премногу линии, се задржува секој N-ти слој (за да остане облик), а не случајни линии.
-    Враќа (segments, {"g": грамови потпора (густина PLA), "dz": висина на прикажан слој, "layers": n})."""
-    by_z = defaultdict(list)
+SUPPORT_MAX_INSTANCES = _int_env("SUPPORT_MAX_INSTANCES", 14000)
+
+
+def _merge_collinear(pts: list, z: float, cos_tol: float = 0.985) -> list:
+    """Полилинија -> најмалку отсечки (соседните речиси праволиниски се спојуваат)."""
+    out = []
+    ax, ay = pts[0]
+    bx, by = pts[1]
+    for cx, cy in pts[2:]:
+        ux, uy = bx - ax, by - ay
+        vx, vy = cx - bx, cy - by
+        nu, nv = math.hypot(ux, uy), math.hypot(vx, vy)
+        if nu > 1e-6 and nv > 1e-6 and (ux * vx + uy * vy) / (nu * nv) >= cos_tol:
+            bx, by = cx, cy
+            continue
+        out.append([ax, ay, z, bx, by, z])
+        ax, ay, bx, by = bx, by, cx, cy
+    out.append([ax, ay, z, bx, by, z])
+    return out
+
+
+def _layer_shapes(chains: list, z: float):
+    """Затворени кружни јамки (гранки на органски потпори) -> дискови [cx,cy,z,r]; останатото -> отсечки."""
+    discs, segs = [], []
+    for pts in chains:
+        if len(pts) < 2:
+            continue
+        if len(pts) >= 7:
+            arr = np.asarray(pts[:-1], dtype=float)
+            c = arr.mean(axis=0)
+            rs = np.hypot(arr[:, 0] - c[0], arr[:, 1] - c[1])
+            rm = float(rs.mean())
+            gap = math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1])
+            if rm > 0.3 and gap <= max(0.8, 0.35 * rm) and rs.max() <= 1.8 * max(rs.min(), 0.05):
+                discs.append([float(c[0]), float(c[1]), z, rm + 0.22])
+                continue
+        segs.extend(_merge_collinear(pts, z))
+    if discs and segs:   # линии целосно во диск (полнење на дебела гранка) не се гледаат
+        d = np.asarray(discs, dtype=float)
+        sg = np.asarray(segs, dtype=float)
+        def inside(xs, ys):
+            return ((xs[:, None] - d[None, :, 0]) ** 2 + (ys[:, None] - d[None, :, 1]) ** 2 <= d[None, :, 3] ** 2).any(axis=1)
+        keep = ~(inside(sg[:, 0], sg[:, 1]) & inside(sg[:, 3], sg[:, 4]))
+        segs = [segs[i] for i in np.nonzero(keep)[0]]
+    return discs, segs
+
+
+def extract_support_segments(gcode_path: str, max_instances: int = 0):
+    """Потпорите од G-code за 3D прегледот (центар на плочата = 0,0):
+       segments [x1,y1,z1,x2,y2,z2] (прави линии, споени) и discs [cx,cy,z,r] (гранки на органски потпори).
+    Ако има премногу, се задржува секој N-ти слој. Враќа (segments, discs, stats)."""
+    max_instances = max_instances or SUPPORT_MAX_INSTANCES
+    layers = defaultdict(list)       # z -> листа на полилинии
+    chain = []
+    chain_z = None
     cur_type = ""
     x = y = z = 0.0
     e = 0.0
     rel = False
     sup_e = 0.0
+
+    def flush():
+        nonlocal chain
+        if len(chain) >= 2:
+            layers[round(chain_z, 3)].append(chain)
+        chain = []
+
     with open(gcode_path, "r", errors="ignore") as f:
         for line in f:
             if line.startswith(";TYPE:"):
                 cur_type = line[6:].strip()
+                flush()
                 continue
             if line.startswith("M83"):
                 rel = True
@@ -1114,37 +1179,47 @@ def extract_support_segments(gcode_path: str, max_segments: int = 9000):
             de = 0.0
             if ne is not None:
                 de = ne if rel else ne - e
-            extruding = de > 0
-            if nz is not None:
+            if nz is not None and nz != z:
+                flush()
                 z = nz
             if nx is not None or ny is not None:
                 px, py = x, y
                 x = nx if nx is not None else x
                 y = ny if ny is not None else y
-                if extruding and cur_type.startswith("Support"):
+                if de > 0 and cur_type.startswith("Support"):
                     sup_e += de
-                    by_z[round(z, 3)].append([px - 150.0, py - 150.0, z, x - 150.0, y - 150.0, z])
+                    if not chain:
+                        chain_z = z
+                        chain.append((px - 150.0, py - 150.0))
+                    chain.append((x - 150.0, y - 150.0))
+                elif chain:
+                    flush()
+            elif de < 0 and chain:
+                flush()
             if ne is not None and not rel:
                 e = ne
-    zs = sorted(by_z)
+    flush()
+
+    zs = sorted(layers)
     layer_h = 0.2
     if len(zs) > 2:
         d = np.diff(np.array(zs[1:]))
         d = d[d > 0.01]
         if len(d):
             layer_h = float(np.median(d))
-    total = sum(len(v) for v in by_z.values())
-    k = max(1, math.ceil(total / max_segments)) if max_segments else 1
-    segs = []
+    shaped = {zz: _layer_shapes(layers[zz], zz) for zz in zs}
+    total = sum(len(dd) + len(ss) for dd, ss in shaped.values())
+    k = max(1, math.ceil(total / max_instances)) if total else 1
+    discs, segs = [], []
     for i, zz in enumerate(zs):
         if i % k == 0:
-            segs.extend(by_z[zz])
-    if len(segs) > int(max_segments * 1.3):
-        step = len(segs) // max_segments + 1
-        segs = segs[::step]
+            dd, ss = shaped[zz]
+            discs.extend(dd)
+            segs.extend(ss)
     grams = sup_e * math.pi * (1.75 / 2.0) ** 2 / 1000.0 * SLICER_REF_DENSITY
     stats = {"g": round(grams, 1), "dz": round(layer_h * k, 3), "layers": len(zs)}
-    return [[round(v, 1) for v in sg] for sg in segs], stats
+    r1 = lambda v: round(float(v), 1)
+    return ([[r1(v) for v in sg] for sg in segs], [[r1(a), r1(b), r1(c), round(float(r), 2)] for a, b, c, r in discs], stats)
 
 
 SLICER_TIMEOUT = _int_env("SLICER_TIMEOUT", 360)
@@ -1328,22 +1403,34 @@ async def finalize_model(job, mesh, model_id, ai_data, *, tripo_prompt, attempts
     if len(mesh.vertices) == 0 or max(mesh.extents) <= 0.1:
         mesh = trimesh.creation.box(extents=[50.0, 50.0, 20.0])
         is_fallback = True
+    design_dims = [round(float(x), 1) for x in mesh.extents]
+    dim_rep = cad.dims_report(mesh.extents, req or [None, None, None])
+    rotated = ""
+    if mode == "cad" and not is_fallback:
+        # технички дел: сврти го (по 90°) така што ќе има најмалку надвиси -> помалку потпори
+        try:
+            mesh, rotated = cad.orient_for_print(mesh, MAX_XY_MM, BED_MM)
+            if rotated:
+                note = (note + " Свртен е за печатење (" + cad.ORIENT_LABEL.get(rotated, rotated) +
+                        "), за да има помалку потпори. Мерките се исти.").strip()
+                assess = None
+        except Exception as e:
+            log(model_id, "ORIENT", e)
     mesh.apply_translation([
         -(mesh.bounds[0][0] + mesh.bounds[1][0]) / 2.0,
         -(mesh.bounds[0][1] + mesh.bounds[1][1]) / 2.0,
         -mesh.bounds[0][2],
     ])
     mesh.export(stl_path)
-    dim_rep = cad.dims_report(mesh.extents, req or [None, None, None])
     if assess is None:
         assess = assess_mesh(mesh.vertices, mesh.faces, bool(mesh.is_watertight), expect_flat)
 
     set_stage(job, "slice", "PrusaSlicer")
     slicer_ok, grams, tstr, slicer_err, slicer_profile = await run_slicer(stl_path, gcode_path)
-    supports, support_info = [], None
+    supports, support_discs, support_info = [], [], None
     if slicer_ok:
         try:
-            supports, sst = await asyncio.to_thread(extract_support_segments, gcode_path)
+            supports, support_discs, sst = await asyncio.to_thread(extract_support_segments, gcode_path)
             support_info = {"g": sst["g"], "pct": int(round(100.0 * sst["g"] / grams)) if grams > 0 else 0,
                             "dz": sst["dz"], "style": slicer_profile}
         except Exception as e:
@@ -1359,10 +1446,11 @@ async def finalize_model(job, mesh, model_id, ai_data, *, tripo_prompt, attempts
     set_stage(job, "verify", "Проверка на резултатот")
     result = build_result(
         model_id=model_id, ai_data=ai_data, grams_ref=grams, print_time_str=tstr if slicer_ok else "",
-        dims=[round(float(x), 1) for x in mesh.extents], watertight=bool(mesh.is_watertight),
+        dims=design_dims, watertight=bool(mesh.is_watertight),
         slicer_ok=slicer_ok, slicer_err=slicer_err, supports=supports, is_fallback=is_fallback,
         assess=assess, tripo_prompt=tripo_prompt, attempts=max(1, len(attempts_log)), note=note,
-        dim_report=dim_rep, mode=mode, support_info=support_info,
+        dim_report=dim_rep, mode=mode, support_info=support_info, support_discs=support_discs,
+        print_dims=[round(float(x), 1) for x in mesh.extents], rotated=rotated,
     )
     try:
         with open(os.path.join(MODELS_DIR, f"{model_id}.meta.json"), "w", encoding="utf-8") as f:
