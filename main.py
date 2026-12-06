@@ -70,7 +70,7 @@ from pydantic import BaseModel
 import auth
 import cad_engine as cad
 
-VERSION = "5.2"
+VERSION = "5.3"
 
 # ---------------------------------------------------------------- конфигурација
 DATA_DIR = os.environ.get("DATA_DIR", ".")
@@ -412,8 +412,24 @@ def estimate_grams(volume_cm3: float) -> float:
     return max(round(volume_cm3 * SLICER_REF_DENSITY * 0.45, 1), 1.5)
 
 
+STYLE_LABEL = {"organic": "органски (дрво)", "snug": "прилепени (snug)", "basic": "мрежа"}
+
+
+def build_tips(assess: dict, supports: list, support_info: dict | None, mode: str) -> list:
+    tips = []
+    pct = (support_info or {}).get("pct", 0) if supports else 0
+    if pct >= 30:
+        tips.append("Потпорите се голем дел од пластиката. Ако предметот се подели на два дела или се сврти, "
+                    "печатењето е поевтино и површината почиста. Оператор го проверува ова пред печатење.")
+    elif supports and pct >= 12:
+        tips.append("Потпорите се отстрануваат рачно; на тие места површината може да е малку погруба.")
+    if (assess or {}).get("overhang_pct", 0) >= 25 and not supports:
+        tips.append("Има стрмни надвиси. Слајсерот ги проценил како печатливи без потпори.")
+    return tips
+
+
 def build_checks(assess: dict, slicer_ok: bool, supports_n: int, dims, is_fallback: bool, slicer_err: str = "",
-                 dim_report: dict | None = None, mode: str = "tripo") -> list:
+                 dim_report: dict | None = None, mode: str = "tripo", support_info: dict | None = None) -> list:
     ids = {i["id"] for i in assess["issues"]}
     fits = max(dims[0], dims[1]) <= BED_MM and dims[2] <= BED_MM
     checks = [
@@ -428,7 +444,9 @@ def build_checks(assess: dict, slicer_ok: bool, supports_n: int, dims, is_fallba
         {"id": "slicer", "label": "Слајсер (PrusaSlicer)", "ok": bool(slicer_ok),
          "detail": "G-code е создаден." if slicer_ok else ("Не успеа" + (f": {slicer_err[-120:]}" if slicer_err else "") + ". Грамажата е проценка.")},
         {"id": "supports", "label": "Потпори", "ok": None,
-         "detail": (f"Автоматски потпори ({supports_n} линии во прегледот)." if supports_n else
+         "detail": ((f"Потребни: околу {support_info['g']:g} g ({support_info['pct']}% од пластиката), "
+                     f"тип {STYLE_LABEL.get(support_info.get('style'), 'автоматски')}. Се отстрануваат рачно."
+                     if support_info else "Автоматски потпори.") if supports_n else
                     ("Не се потребни." if slicer_ok else "Непознато без слајсер."))},
     ]
     if dim_report and dim_report.get("checked"):
@@ -455,7 +473,7 @@ def build_checks(assess: dict, slicer_ok: bool, supports_n: int, dims, is_fallba
 
 def build_result(*, model_id, ai_data, grams_ref, print_time_str, dims, watertight, slicer_ok, slicer_err,
                  supports, is_fallback, assess, tripo_prompt="", attempts=1, note="", dim_report=None,
-                 mode="tripo") -> dict:
+                 mode="tripo", support_info=None) -> dict:
     mats = material_table(grams_ref)
     rec = ai_data.get("recommended_material")
     rec = rec if rec in MATERIALS else "PLA"
@@ -508,8 +526,14 @@ def build_result(*, model_id, ai_data, grams_ref, print_time_str, dims, watertig
             "dims_ok": (dim_report or {}).get("ok"),
             "dims_max_error_mm": (dim_report or {}).get("max_error_mm"),
             "generator": mode,
+            "support_g": (support_info or {}).get("g", 0.0) if supports else 0.0,
+            "support_pct": (support_info or {}).get("pct", 0) if supports else 0,
+            "support_style": (support_info or {}).get("style", ""),
         },
-        "checks": build_checks(assess, slicer_ok, len(supports), dims, is_fallback, slicer_err, dim_report, mode),
+        "support_dz": (support_info or {}).get("dz", 0.2),
+        "tips": build_tips(assess, supports, support_info, mode),
+        "checks": build_checks(assess, slicer_ok, len(supports), dims, is_fallback, slicer_err, dim_report, mode,
+                               support_info),
     }
 
 
@@ -1050,13 +1074,16 @@ def repair_mesh(mesh):
 _slicer_sem = asyncio.Semaphore(1)
 
 
-def extract_support_segments(gcode_path: str, max_segments: int = 6000):
-    """Потпорите од G-code како линии [x1,y1,z1,x2,y2,z2] (центар на плочата = 0,0)."""
-    segs = []
+def extract_support_segments(gcode_path: str, max_segments: int = 9000):
+    """Потпорите од G-code: линии [x1,y1,z1,x2,y2,z2] (центар на плочата = 0,0) и статистика.
+    Ако има премногу линии, се задржува секој N-ти слој (за да остане облик), а не случајни линии.
+    Враќа (segments, {"g": грамови потпора (густина PLA), "dz": висина на прикажан слој, "layers": n})."""
+    by_z = defaultdict(list)
     cur_type = ""
     x = y = z = 0.0
     e = 0.0
     rel = False
+    sup_e = 0.0
     with open(gcode_path, "r", errors="ignore") as f:
         for line in f:
             if line.startswith(";TYPE:"):
@@ -1084,7 +1111,10 @@ def extract_support_segments(gcode_path: str, max_segments: int = 6000):
                 elif c == "Y": ny = val
                 elif c == "Z": nz = val
                 elif c == "E": ne = val
-            extruding = ne is not None and ((ne > 0) if rel else (ne > e))
+            de = 0.0
+            if ne is not None:
+                de = ne if rel else ne - e
+            extruding = de > 0
             if nz is not None:
                 z = nz
             if nx is not None or ny is not None:
@@ -1092,13 +1122,29 @@ def extract_support_segments(gcode_path: str, max_segments: int = 6000):
                 x = nx if nx is not None else x
                 y = ny if ny is not None else y
                 if extruding and cur_type.startswith("Support"):
-                    segs.append([px - 150.0, py - 150.0, z, x - 150.0, y - 150.0, z])
+                    sup_e += de
+                    by_z[round(z, 3)].append([px - 150.0, py - 150.0, z, x - 150.0, y - 150.0, z])
             if ne is not None and not rel:
                 e = ne
-    if len(segs) > max_segments:
+    zs = sorted(by_z)
+    layer_h = 0.2
+    if len(zs) > 2:
+        d = np.diff(np.array(zs[1:]))
+        d = d[d > 0.01]
+        if len(d):
+            layer_h = float(np.median(d))
+    total = sum(len(v) for v in by_z.values())
+    k = max(1, math.ceil(total / max_segments)) if max_segments else 1
+    segs = []
+    for i, zz in enumerate(zs):
+        if i % k == 0:
+            segs.extend(by_z[zz])
+    if len(segs) > int(max_segments * 1.3):
         step = len(segs) // max_segments + 1
         segs = segs[::step]
-    return [[round(v, 1) for v in sg] for sg in segs]
+    grams = sup_e * math.pi * (1.75 / 2.0) ** 2 / 1000.0 * SLICER_REF_DENSITY
+    stats = {"g": round(grams, 1), "dz": round(layer_h * k, 3), "layers": len(zs)}
+    return [[round(v, 1) for v in sg] for sg in segs], stats
 
 
 SLICER_TIMEOUT = _int_env("SLICER_TIMEOUT", 360)
@@ -1119,43 +1165,108 @@ def _run_group(cmd: list, timeout: int):
     return subprocess.CompletedProcess(cmd, p.returncode, out, err)
 
 
-async def run_slicer(stl_path: str, gcode_path: str):
-    """Враќа (ok, grams, time_str, error)."""
+SLICER_VERSION = ""
+_SLICER_VT = None            # (major, minor)
+_SLICER_PROFILE_OK = ""      # последниот профил што успеал
+_SLICER_CAPS = {"organic": 120, "snug": 180}
+
+
+def _probe_slicer():
+    """Ја чита верзијата на PrusaSlicer (за избор на тип на потпори)."""
+    global SLICER_VERSION, _SLICER_VT
+    if not (shutil.which(SLICER_BIN) or os.path.exists(SLICER_BIN)):
+        return
+    prefixes = [[]] + ([["xvfb-run", "-a"]] if shutil.which("xvfb-run") else [])
+    for pre in prefixes:
+        try:
+            p = subprocess.run(pre + [SLICER_BIN, "--version"], capture_output=True, text=True, timeout=30,
+                               start_new_session=True)
+            m = re.search(r"(\d+)\.(\d+)\.(\d+)", (p.stdout or "") + (p.stderr or ""))
+            if m:
+                SLICER_VERSION = ".".join(m.groups())
+                _SLICER_VT = (int(m.group(1)), int(m.group(2)))
+                log("SLICER", "верзија", SLICER_VERSION)
+                return
+        except Exception as e:
+            log("SLICER", "version", e)
+
+
+def _slicer_profiles() -> list:
+    order = ["organic", "snug", "basic"]
+    if _SLICER_VT and _SLICER_VT < (2, 6):
+        order = ["snug", "basic"]           # органски (дрво) потпори има од 2.6 нагоре
+    if _SLICER_PROFILE_OK in order:
+        order = [_SLICER_PROFILE_OK] + [p for p in order if p != _SLICER_PROFILE_OK]
+    return order
+
+
+def _slicer_cmd(stl_path: str, gcode_path: str, profile: str) -> list:
     cmd = [
         SLICER_BIN, "--export-gcode", "--center", "150,150",
         "--bed-shape", "0x0,300x0,300x300,0x300", "--max-print-height", "300",
         "--support-material", "--support-material-auto",
         "--layer-height", "0.2", "--fill-density", "20%",
         "--filament-diameter", "1.75", "--filament-density", str(SLICER_REF_DENSITY),   # без густина слајсерот враќа 0 g
-        "-o", gcode_path, stl_path,
     ]
+    if profile in ("organic", "snug"):
+        # потпори само под вистински надвиси (>40° од вертикала), со проретчен контакт -> полесно се кршат
+        cmd += ["--support-material-style", profile, "--support-material-threshold", "50",
+                "--support-material-interface-layers", "2", "--support-material-interface-spacing", "0.2",
+                "--support-material-xy-spacing", "60%"]
+    cmd += ["-o", gcode_path, stl_path]
     if not os.environ.get("DISPLAY") and shutil.which("xvfb-run"):
         cmd = ["xvfb-run", "-a"] + cmd
-    err = ""
+    return cmd
+
+
+async def run_slicer(stl_path: str, gcode_path: str):
+    """Враќа (ok, grams, time_str, error, profile). Пробува органски -> snug -> основни потпори."""
+    global _SLICER_PROFILE_OK
+    err, used = "", ""
     grams, tstr = 0.0, ""
+    t_start = time.time()
     try:
         async with _slicer_sem:
-            proc = await asyncio.to_thread(_run_group, cmd, SLICER_TIMEOUT)
-        if proc.returncode != 0:
-            err = (proc.stderr or proc.stdout or "")[-300:].strip()
-            log("SLICER", "STDERR:", err)
-        elif not os.path.exists(gcode_path):
-            err = "слајсерот не создаде G-code"
-        else:
-            size = os.path.getsize(gcode_path)
-            with open(gcode_path, "rb") as f:
-                f.seek(max(0, size - 400000))
-                tail = f.read().decode("latin1")
-            g = re.findall(r"filament used \[g\]\s*=\s*([\d.]+)", tail)
-            t = re.search(r"estimated printing time \(normal mode\)\s*=\s*([^\r\n]+)", tail)
-            grams = float(g[-1]) if g else 0.0
-            tstr = t.group(1).strip() if t else ""
-            if grams <= 0:
+            for profile in _slicer_profiles():
+                budget = SLICER_TIMEOUT - (time.time() - t_start)
+                tmo = int(max(45, min(budget, _SLICER_CAPS.get(profile, SLICER_TIMEOUT))))
+                if os.path.exists(gcode_path):
+                    os.remove(gcode_path)
+                t0 = time.time()
+                try:
+                    proc = await asyncio.to_thread(_run_group, _slicer_cmd(stl_path, gcode_path, profile), tmo)
+                except RuntimeError as e:          # истек на времето -> пробај поедноставни потпори
+                    err = str(e)
+                    log("SLICER", profile, "TIMEOUT", tmo)
+                    if budget < 60:
+                        break
+                    continue
+                if proc.returncode != 0:
+                    err = (proc.stderr or proc.stdout or "")[-300:].strip()
+                    log("SLICER", profile, "STDERR:", err)
+                    if time.time() - t0 < 45:      # брза грешка = опцијата не е поддржана
+                        continue
+                    break
+                if not os.path.exists(gcode_path):
+                    err = "слајсерот не создаде G-code"
+                    continue
+                size = os.path.getsize(gcode_path)
+                with open(gcode_path, "rb") as f:
+                    f.seek(max(0, size - 400000))
+                    tail = f.read().decode("latin1")
+                g = re.findall(r"filament used \[g\]\s*=\s*([\d.]+)", tail)
+                t = re.search(r"estimated printing time \(normal mode\)\s*=\s*([^\r\n]+)", tail)
+                grams = float(g[-1]) if g else 0.0
+                tstr = t.group(1).strip() if t else ""
+                if grams > 0:
+                    err, used = "", profile
+                    _SLICER_PROFILE_OK = profile
+                    break
                 err = "слајсерот не врати грамажа"
     except Exception as e:
         err = str(e)[:300] or e.__class__.__name__
         log("SLICER", "ERROR:", err)
-    return (grams > 0 and not err), grams, tstr, err
+    return (grams > 0 and not err), grams, tstr, err, used
 
 
 # ---------------------------------------------------------------- задачи (jobs)
@@ -1228,11 +1339,13 @@ async def finalize_model(job, mesh, model_id, ai_data, *, tripo_prompt, attempts
         assess = assess_mesh(mesh.vertices, mesh.faces, bool(mesh.is_watertight), expect_flat)
 
     set_stage(job, "slice", "PrusaSlicer")
-    slicer_ok, grams, tstr, slicer_err = await run_slicer(stl_path, gcode_path)
-    supports = []
+    slicer_ok, grams, tstr, slicer_err, slicer_profile = await run_slicer(stl_path, gcode_path)
+    supports, support_info = [], None
     if slicer_ok:
         try:
-            supports = await asyncio.to_thread(extract_support_segments, gcode_path)
+            supports, sst = await asyncio.to_thread(extract_support_segments, gcode_path)
+            support_info = {"g": sst["g"], "pct": int(round(100.0 * sst["g"] / grams)) if grams > 0 else 0,
+                            "dz": sst["dz"], "style": slicer_profile}
         except Exception as e:
             log("SUPPORTS", e)
     if not slicer_ok:
@@ -1249,7 +1362,7 @@ async def finalize_model(job, mesh, model_id, ai_data, *, tripo_prompt, attempts
         dims=[round(float(x), 1) for x in mesh.extents], watertight=bool(mesh.is_watertight),
         slicer_ok=slicer_ok, slicer_err=slicer_err, supports=supports, is_fallback=is_fallback,
         assess=assess, tripo_prompt=tripo_prompt, attempts=max(1, len(attempts_log)), note=note,
-        dim_report=dim_rep, mode=mode,
+        dim_report=dim_rep, mode=mode, support_info=support_info,
     )
     try:
         with open(os.path.join(MODELS_DIR, f"{model_id}.meta.json"), "w", encoding="utf-8") as f:
@@ -1462,6 +1575,7 @@ async def _periodic_cleanup():
 @app.on_event("startup")
 async def _startup():
     asyncio.create_task(_periodic_cleanup())
+    asyncio.create_task(asyncio.to_thread(_probe_slicer))
     log("START", f"Model D v{VERSION} | tripo={bool(TRIPO_API_KEY)} groq={bool(GROQ_API_KEY)} "
                  f"slicer={bool(shutil.which(SLICER_BIN) or os.path.exists(SLICER_BIN))} pymeshfix={pymeshfix is not None}")
 
@@ -1473,6 +1587,7 @@ def health_payload():
         "tripo_enabled": bool(TRIPO_API_KEY), "groq_enabled": bool(GROQ_API_KEY),
         "slicer_found": bool(shutil.which(SLICER_BIN) or os.path.exists(SLICER_BIN)),
         "xvfb_found": bool(shutil.which("xvfb-run")), "pymeshfix": pymeshfix is not None,
+        "slicer_version": SLICER_VERSION, "support_style": _SLICER_PROFILE_OK,
         "google_enabled": bool(GOOGLE_CLIENT_ID), "mail_configured": auth.mail_configured(),
         "jobs_active": sum(1 for j in JOBS.values() if j["status"] == "processing"),
         "learning_records": len(_RECORDS),
@@ -1493,7 +1608,7 @@ def api_health():
 def api_config():
     return {
         "version": VERSION, "bed_mm": BED_MM, "min_height_mm": MIN_H_MM, "max_height_mm": MAX_H_MM, "markup": MARKUP,
-        "min_price_mkd": MIN_PRICE_MKD, "currency": "ден.",
+        "min_price_mkd": MIN_PRICE_MKD, "currency": "ден.", "model_ttl_days": MODEL_TTL_DAYS,
         "materials": {k: {"label": v["label"], "note": v["note"], "price_per_g": v["price_per_g"]} for k, v in MATERIALS.items()},
         "stages": [{"key": k, "label": l} for k, l in STAGES],
         "limits": {"guest_per_day": GUEST_PER_DAY, "user_per_day": USER_PER_DAY},
@@ -1867,12 +1982,45 @@ async def generate_from_image(req: ImageRequest, request: Request):
     return {"status": "processing", "job_id": job["id"], "stages": [{"key": k, "label": l} for k, l in STAGES], "quota": quota_public(key, user)}
 
 
+JOB_ID_RE = re.compile(r"^[0-9a-f]{8,32}$")
+
+
+def load_result(model_id: str):
+    if not MODEL_ID_RE.match(model_id or ""):
+        return None
+    path = os.path.join(MODELS_DIR, f"{model_id}.result.json")
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
 @app.get("/api/job/{job_id}")
 async def get_job(job_id: str):
     job = JOBS.get(job_id)
     if not job:
-        return {"status": "failed", "message": "Задачата не е пронајдена (серверот можеби се рестартирал). Пробај повторно."}
+        # серверот се рестартирал: ако моделот веќе е готов, врати го од диск
+        res = load_result(job_id[:8]) if JOB_ID_RE.match(job_id) else None
+        if res:
+            res.update({"job_id": job_id})
+            return res
+        return {"status": "failed", "lost": True,
+                "message": "Задачата не е пронајдена (серверот можеби се рестартирал). Пробај повторно."}
     return job_public(job)
+
+
+@app.get("/api/model/{model_id}")
+async def get_shared_model(model_id: str, request: Request):
+    """Јавен линк за споделување (?m=...). Моделите се чуваат MODEL_TTL_DAYS дена."""
+    if not rate_ok("share:" + client_ip(request), limit=120):
+        return _err("Премногу барања.")
+    res = load_result(model_id)
+    if not res:
+        return {"status": "expired", "message": f"Моделот не постои или е избришан (се чуваат {MODEL_TTL_DAYS} дена)."}
+    return res
 
 
 @app.post("/api/feedback")
