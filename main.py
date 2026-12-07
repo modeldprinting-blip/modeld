@@ -1102,12 +1102,13 @@ async def cad_build(job, ai_data, history, req, model_id):
 
 _DEAD_VISION: set = set()
 _VISION_OK = ""
+_VISION_LAST_ERR = ""
 
 
 async def vision_check(mesh, ctx: dict):
     """Рендер на моделот (2 агли) + Groq vision: дали личи на побараниот предмет?
     Враќа {"match", "confidence", "seen", "model"} или None ако проверката не е достапна."""
-    global _VISION_OK
+    global _VISION_OK, _VISION_LAST_ERR
     subject = (ctx or {}).get("subject_en") or ""
     if not (VISION_CHECK and groq_client and subject):
         return None
@@ -1115,6 +1116,7 @@ async def vision_check(mesh, ctx: dict):
         png = await asyncio.wait_for(asyncio.to_thread(rnd.render_mesh_png, mesh), timeout=40)
     except Exception as e:
         log("VISION", "рендер", e)
+        _VISION_LAST_ERR = f"render: {type(e).__name__}: {e}"[:300]
         return None
     url = "data:image/png;base64," + base64.b64encode(png).decode("ascii")
     text = (
@@ -1146,6 +1148,7 @@ async def vision_check(mesh, ctx: dict):
         except Exception as e:
             msg = str(e).lower()
             log("VISION", model, str(e)[:200])
+            _VISION_LAST_ERR = f"{model}: {type(e).__name__}: {e}"[:300]
             if ("not found" in msg or "model_not_found" in msg or "decommission" in msg or "does not support" in msg
                     or "not supported" in msg or "invalid_request" in msg or "400" in msg):
                 _DEAD_VISION.add(model)
@@ -1366,11 +1369,13 @@ def _probe_slicer():
             log("SLICER", "version", e)
 
 
-def _slicer_profiles() -> list:
+def _slicer_profiles(big: bool = False) -> list:
     order = ["organic", "snug", "basic"]
     if _SLICER_VT and _SLICER_VT < (2, 6):
         order = ["snug", "basic"]           # органски (дрво) потпори има од 2.6 нагоре
-    if _SLICER_PROFILE_OK in order:
+    if big:
+        order = [p for p in order if p != "organic"]   # органските се пребавни за многу големи модели
+    elif _SLICER_PROFILE_OK in order:
         order = [_SLICER_PROFILE_OK] + [p for p in order if p != _SLICER_PROFILE_OK]
     return order
 
@@ -1391,20 +1396,24 @@ def _slicer_cmd(stl_path: str, gcode_path: str, profile: str) -> list:
     cmd += ["-o", gcode_path, stl_path]
     if not os.environ.get("DISPLAY") and shutil.which("xvfb-run"):
         cmd = ["xvfb-run", "-a"] + cmd
+    if shutil.which("nice"):
+        cmd = ["nice", "-n", "15"] + cmd     # понизок приоритет: сајтот и API остануваат брзи додека се слајсира
     return cmd
 
 
-async def run_slicer(stl_path: str, gcode_path: str):
-    """Враќа (ok, grams, time_str, error, profile). Пробува органски -> snug -> основни потпори."""
+async def run_slicer(stl_path: str, gcode_path: str, big: bool = False):
+    """Враќа (ok, grams, time_str, error, profile). Пробува органски -> snug -> основни потпори
+    (за многу големи модели: snug -> основни, со повеќе време)."""
     global _SLICER_PROFILE_OK
+    caps = {"snug": 230} if big else _SLICER_CAPS
     err, used = "", ""
     grams, tstr = 0.0, ""
     t_start = time.time()
     try:
         async with _slicer_sem:
-            for profile in _slicer_profiles():
+            for profile in _slicer_profiles(big):
                 budget = SLICER_TIMEOUT - (time.time() - t_start)
-                tmo = int(max(45, min(budget, _SLICER_CAPS.get(profile, SLICER_TIMEOUT))))
+                tmo = int(max(45, min(budget, caps.get(profile, SLICER_TIMEOUT))))
                 if os.path.exists(gcode_path):
                     os.remove(gcode_path)
                 t0 = time.time()
@@ -1435,7 +1444,8 @@ async def run_slicer(stl_path: str, gcode_path: str):
                 tstr = t.group(1).strip() if t else ""
                 if grams > 0:
                     err, used = "", profile
-                    _SLICER_PROFILE_OK = profile
+                    if not big:
+                        _SLICER_PROFILE_OK = profile
                     break
                 err = "слајсерот не врати грамажа"
     except Exception as e:
@@ -1526,7 +1536,8 @@ async def finalize_model(job, mesh, model_id, ai_data, *, tripo_prompt, attempts
         assess = assess_mesh(mesh.vertices, mesh.faces, bool(mesh.is_watertight), expect_flat)
 
     set_stage(job, "slice", "PrusaSlicer")
-    slicer_ok, grams, tstr, slicer_err, slicer_profile = await run_slicer(stl_path, gcode_path)
+    big = max(float(x) for x in mesh.extents) > 180.0 or assess.get("volume_cm3", 0) > 300.0
+    slicer_ok, grams, tstr, slicer_err, slicer_profile = await run_slicer(stl_path, gcode_path, big)
     supports, support_cols, support_info = [], [], None
     if slicer_ok:
         try:
@@ -1808,6 +1819,7 @@ def health_payload():
         "xvfb_found": bool(shutil.which("xvfb-run")), "pymeshfix": pymeshfix is not None,
         "slicer_version": SLICER_VERSION, "support_style": _SLICER_PROFILE_OK,
         "tripo_version": _TRIPO_VERSION_OK, "vision_model": _VISION_OK, "vision_check": VISION_CHECK,
+        "vision_error": _VISION_LAST_ERR, "vision_dead": sorted(_DEAD_VISION),
         "data_persistent": bool(os.environ.get("DATA_DIR")) and os.path.ismount(DATA_DIR),
         "google_enabled": bool(GOOGLE_CLIENT_ID), "mail_configured": auth.mail_configured(),
         "jobs_active": sum(1 for j in JOBS.values() if j["status"] == "processing"),
