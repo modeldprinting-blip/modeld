@@ -70,8 +70,10 @@ from pydantic import BaseModel
 
 import auth
 import cad_engine as cad
+import understand as und
+import render as rnd
 
-VERSION = "5.4"
+VERSION = "5.5"
 
 # ---------------------------------------------------------------- конфигурација
 DATA_DIR = os.environ.get("DATA_DIR", ".")
@@ -106,6 +108,13 @@ REQUIRE_LOGIN_ORDER = (os.environ.get("REQUIRE_LOGIN_TO_ORDER") or "") == "1"
 GOOGLE_CLIENT_ID = (os.environ.get("GOOGLE_CLIENT_ID") or "").strip()
 MAX_RETRIES = max(0, min(_int_env("MAX_RETRIES", 1), 2))
 CAD_MAX_FIXES = max(0, min(_int_env("CAD_MAX_FIXES", 3), 5))   # колку пати AI ја поправа CAD скриптата
+VISION_CHECK = (os.environ.get("VISION_CHECK") or "1") != "0"     # AI проверка дали моделот личи на предметот
+GROQ_VISION_MODELS = [m.strip() for m in (os.environ.get("GROQ_VISION_MODELS") or
+                      "meta-llama/llama-4-scout-17b-16e-instruct,meta-models/muse-spark-open,"
+                      "meta-llama/llama-4-maverick-17b-128e-instruct").split(",") if m.strip()]
+# најновите Tripo модели прво (H3.5, H3.1); ако некој не е прифатен, се користи стандардниот. Празно = стандарден.
+_TMV = os.environ.get("TRIPO_MODEL_VERSIONS")
+TRIPO_MODEL_VERSIONS = [m.strip() for m in (_TMV if _TMV is not None else "v3.5-20261108,v3.1-20260211").split(",") if m.strip()]
 MODEL_TTL_DAYS = _int_env("MODEL_TTL_DAYS", 14)
 
 BED_MM = 300.0          # печатач 30 x 30 cm
@@ -431,7 +440,8 @@ def build_tips(assess: dict, supports, support_info: dict | None, mode: str) -> 
 
 
 def build_checks(assess: dict, slicer_ok: bool, supports_n: int, dims, is_fallback: bool, slicer_err: str = "",
-                 dim_report: dict | None = None, mode: str = "tripo", support_info: dict | None = None) -> list:
+                 dim_report: dict | None = None, mode: str = "tripo", support_info: dict | None = None,
+                 vision: dict | None = None, subject_mk: str = "") -> list:
     ids = {i["id"] for i in assess["issues"]}
     fits = max(dims[0], dims[1]) <= BED_MM and dims[2] <= BED_MM
     checks = [
@@ -451,6 +461,17 @@ def build_checks(assess: dict, slicer_ok: bool, supports_n: int, dims, is_fallba
                      if support_info else "Автоматски потпори.") if supports_n else
                     ("Не се потребни." if slicer_ok else "Непознато без слајсер."))},
     ]
+    if vision:
+        what = f"„{subject_mk}“" if subject_mk else "побараниот предмет"
+        if vision.get("match"):
+            checks.insert(0, {"id": "subject", "label": "Личи на побараното (AI проверка)", "ok": True,
+                              "detail": f"AI го прегледа моделот и потврди дека личи на {what}."})
+        else:
+            checks.insert(0, {"id": "subject", "label": "Личи на побараното (AI проверка)",
+                              "ok": False if _vision_bad(vision) else None,
+                              "detail": f"AI не е сигурен дека моделот личи на {what}"
+                                        + (f" (изгледа како: {vision.get('seen')})" if vision.get("seen") else "")
+                                        + ". Прегледај го пред нарачка."})
     if dim_report and dim_report.get("checked"):
         req_s = " × ".join(f"{a['requested']:g}" for a in dim_report["axes"])
         act_s = " × ".join(f"{a['actual']:g}" for a in dim_report["axes"])
@@ -476,7 +497,7 @@ def build_checks(assess: dict, slicer_ok: bool, supports_n: int, dims, is_fallba
 def build_result(*, model_id, ai_data, grams_ref, print_time_str, dims, watertight, slicer_ok, slicer_err,
                  supports, is_fallback, assess, tripo_prompt="", attempts=1, note="", dim_report=None,
                  mode="tripo", support_info=None, support_cols=None, print_dims=None, rotated="",
-                 debug=None) -> dict:
+                 debug=None, vision=None, subject_mk="") -> dict:
     support_cols = support_cols or []
     sup_n = len(supports) + len(support_cols)
     mats = material_table(grams_ref)
@@ -541,8 +562,9 @@ def build_result(*, model_id, ai_data, grams_ref, print_time_str, dims, watertig
         "support_cols": support_cols,
         "debug": debug or {},
         "tips": build_tips(assess, sup_n, support_info, mode),
+        "subject": subject_mk,
         "checks": build_checks(assess, slicer_ok, sup_n, dims, is_fallback, slicer_err, dim_report, mode,
-                               support_info),
+                               support_info, vision, subject_mk),
     }
 
 
@@ -706,6 +728,12 @@ PURE_CAD_KEYWORDS = [
 SYSTEM_PROMPT = """
 Ти си главен 3D CAD инженер и консултант за 3D печатење на платформата Model D.
 Печатачот има плоча 30x30 cm; максимална висина на моделот 220 mm, максимална ширина 285 mm.
+ЈАЗИК: корисниците често пишуваат македонски со ЛАТИНИЦА (zh=ж, sh=ш, ch=ч, kj=ќ, gj=ѓ, dz=ѕ, c=ц или ч).
+Под таква порака има ред „[истото на кирилица: ...]“ - користи го за да го разбереш значењето.
+Зборовите се МАКЕДОНСКИ, не англиски: „karpa“ = карпа = rock (НЕ carpet), „zhelka“ = желка = turtle.
+Речник на чести предмети: """ + und.GLOSSARY + """.
+Ако не си сигурен што значи зборот за предметот, ПРАШАЈ (needs_info) наместо да погодуваш.
+
 Кога корисникот бара 3D модел, провери дали ги има следните информации:
 1. Точни димензии (висина, ширина/дијаметар во mm или cm).
 2. Намена / услови на користење (топлина, тежина, надворешна употреба, контакт со течности).
@@ -732,6 +760,9 @@ SYSTEM_PROMPT = """
 КРИТИЧНИ ПРАВИЛА ЗА `tripo_prompt`:
 - Дури и ако корисникот напише долг текст со барања за STEP фајлови, технички цртежи или милиметри, во `tripo_prompt` НИКОГАШ не ги вклучувај тие зборови и НИКОГАШ не ставај бројки!
 - `tripo_prompt` МОРА да го именува точниот предмет од првата порака на корисникот (пр. куче, змеј, маска), преведен на англиски. НИКОГАШ генерички збор како "object" или "item". Не го губи предметот кога корисникот само одговара со димензии.
+- Описот после двете точки во `tripo_prompt` МОРА да почнува со `subject_en`.
+- `subject_mk`: САМО главниот предмет (1-4 збора), со ИСТИТЕ зборови што ги напишал корисникот, на кирилица, без мерки и без придавки како „мал“, „детален“ (пр. „желка на карпа“, „куче“, „држач за телефон“).
+- `subject_en`: истиот предмет на англиски, 1-5 збора (пр. "turtle on a rock", "dog", "phone holder").
 - НИКОГАШ не користи зборови "flat", "silhouette", "plate", "relief", "plaque", "2D" освен ако корисникот изречно бара рамна плочка. Објектот мора да е полн 3D волумен со вистинска длабочина.
 - Напиши САМО краток, чист визуелен опис на самиот 3D објект во 10-20 зборови на англиски.
 - Во `target_height_mm` стави ја висината во милиметри (максимум 220.0). За mode "tripo" минимум 15.0; за mode "cad" стави ја точната висина дури и ако е мала (пр. 3 mm) и НЕ пишувај забелешка дека е зголемена.
@@ -745,6 +776,8 @@ SYSTEM_PROMPT = """
 {
   "status": "ready",
   "mode": "tripo" | "cad",
+  "subject_mk": "желка на карпа",
+  "subject_en": "turtle on a rock",
   "note": "Опционална кратка забелешка до корисникот (пр. дека висината е намалена на 220 mm), или празно.",
   "recommended_material": "PLA" | "PETG" | "ABS" | "TPU",
   "material_reason": "Објаснување на македонски зошто оваа пластика е најдобра за намената.",
@@ -890,21 +923,34 @@ def _tripo_fatal(msg: str) -> bool:
             or "unauthor" in m or "forbidden" in m)
 
 
+_TRIPO_BAD_VERSIONS: set = set()
+_TRIPO_VERSION_OK = ""
+
+
 async def tripo_submit(variants: list, headers: dict) -> str:
+    global _TRIPO_VERSION_OK
     last = None
     for payload in variants:
+        mv = payload.get("model_version", "")
         try:
             res = await asyncio.to_thread(http_json_request, TRIPO_TASK_URL, headers, payload, 30)
         except RuntimeError as e:
             if _tripo_fatal(str(e)):
                 raise TripoFatal(str(e))
+            if mv:
+                _TRIPO_BAD_VERSIONS.add(mv)
+                log("TRIPO", "верзијата не е прифатена:", mv, str(e)[:160])
             last = e
             continue
         if res.get("code") == 0:
+            _TRIPO_VERSION_OK = mv or "default"
             return res["data"]["task_id"]
         msg = f"Tripo API одби ({res.get('code')}): {res.get('message')}"
         if _tripo_fatal(msg):
             raise TripoFatal(msg)
+        if mv:
+            _TRIPO_BAD_VERSIONS.add(mv)
+            log("TRIPO", "верзијата не е прифатена:", mv, msg[:160])
         last = RuntimeError(msg)
     raise last or RuntimeError("Tripo не прифати барање")
 
@@ -916,7 +962,8 @@ async def generate_with_tripo(payload_base: dict, target_height_mm: float, glb_p
     rich.update({"texture": False, "pbr": False, "face_limit": TRIPO_FACE_LIMIT})   # печатиме еднобојно: поевтино и побрзо
     if extra:
         rich.update(extra)
-    variants = [rich, dict(payload_base)]            # ако параметрите се одбијат, пробај основно барање
+    variants = [dict(rich, model_version=v) for v in TRIPO_MODEL_VERSIONS if v not in _TRIPO_BAD_VERSIONS]
+    variants += [rich, dict(payload_base)]           # ако верзијата/параметрите се одбијат, пробај основно барање
     task_id = await tripo_submit(variants, headers)
 
     model_url = None
@@ -1051,6 +1098,65 @@ async def cad_build(job, ai_data, history, req, model_id):
         if only_dims and rep_ and rep_.get("max_error_mm", 99) <= 2.0 and mesh.is_watertight:
             return mesh, rep_, code, attempts_log, None
     return None, None, None, attempts_log, err or RuntimeError("CAD моделот не помина проверка")
+
+
+_DEAD_VISION: set = set()
+_VISION_OK = ""
+
+
+async def vision_check(mesh, ctx: dict):
+    """Рендер на моделот (2 агли) + Groq vision: дали личи на побараниот предмет?
+    Враќа {"match", "confidence", "seen", "model"} или None ако проверката не е достапна."""
+    global _VISION_OK
+    subject = (ctx or {}).get("subject_en") or ""
+    if not (VISION_CHECK and groq_client and subject):
+        return None
+    try:
+        png = await asyncio.wait_for(asyncio.to_thread(rnd.render_mesh_png, mesh), timeout=40)
+    except Exception as e:
+        log("VISION", "рендер", e)
+        return None
+    url = "data:image/png;base64," + base64.b64encode(png).decode("ascii")
+    text = (
+        "You check AI-generated 3D models before 3D printing. The picture shows ONE model in plain gray from two "
+        "angles (left and right halves). No colors or textures - that is expected.\n"
+        f"The customer asked for: \"{subject}\".\n"
+        f"Original request (may be Macedonian): \"{(ctx.get('user_text') or '')[:300]}\".\n"
+        f"Does the overall shape clearly represent \"{subject}\"? Judge the main body and main parts, not small details.\n"
+        'Answer ONLY with JSON: {"match": true or false, "confidence": 0.0-1.0, '
+        '"seen": "what the shape actually looks like, max 8 English words"}'
+    )
+    messages = [{"role": "user", "content": [{"type": "text", "text": text},
+                                             {"type": "image_url", "image_url": {"url": url}}]}]
+    for model in [m for m in GROQ_VISION_MODELS if m not in _DEAD_VISION]:
+        try:
+            comp = await asyncio.wait_for(groq_client.chat.completions.create(
+                model=model, messages=messages, temperature=0, max_tokens=200), timeout=40)
+            d = extract_json_object(comp.choices[0].message.content or "")
+            m = d.get("match")
+            if isinstance(m, str):
+                m = m.strip().lower() in ("true", "yes", "да")
+            try:
+                conf = float(d.get("confidence", 0.5))
+            except (TypeError, ValueError):
+                conf = 0.5
+            _VISION_OK = model
+            return {"match": bool(m), "confidence": round(max(0.0, min(conf, 1.0)), 2),
+                    "seen": str(d.get("seen") or "")[:80], "model": model}
+        except Exception as e:
+            msg = str(e).lower()
+            log("VISION", model, str(e)[:200])
+            if ("not found" in msg or "model_not_found" in msg or "decommission" in msg or "does not support" in msg
+                    or "not supported" in msg or "invalid_request" in msg or "400" in msg):
+                _DEAD_VISION.add(model)
+            wait = _rate_limited(e)
+            if wait:
+                await asyncio.sleep(min(wait, 8))
+    return None
+
+
+def _vision_bad(vis) -> bool:
+    return bool(vis) and vis.get("match") is False and vis.get("confidence", 0) >= 0.6
 
 
 def fit_tripo_mesh(mesh, target_h, req, exact=False):
@@ -1388,7 +1494,7 @@ def friendly_error(e: Exception) -> str:
 
 
 async def finalize_model(job, mesh, model_id, ai_data, *, tripo_prompt, attempts_log, user_text, is_fallback,
-                         expect_flat, assess=None, note="", req=None, mode="tripo"):
+                         expect_flat, assess=None, note="", req=None, mode="tripo", vision=None, subject_mk=""):
     """Центрирање, STL, слајсер, потпори, резултат, дневник за учење."""
     stl_path = os.path.join(MODELS_DIR, f"{model_id}_verified.stl")
     gcode_path = os.path.join(MODELS_DIR, f"{model_id}.gcode")
@@ -1444,8 +1550,8 @@ async def finalize_model(job, mesh, model_id, ai_data, *, tripo_prompt, attempts
         slicer_ok=slicer_ok, slicer_err=slicer_err, supports=supports, is_fallback=is_fallback,
         assess=assess, tripo_prompt=tripo_prompt, attempts=max(1, len(attempts_log)), note=note,
         dim_report=dim_rep, mode=mode, support_info=support_info, support_cols=support_cols,
-        print_dims=[round(float(x), 1) for x in mesh.extents], rotated=rotated,
-        debug={"attempts": [{k: a.get(k) for k in ("mode", "ok", "issues", "model", "max_error_mm") if k in a}
+        print_dims=[round(float(x), 1) for x in mesh.extents], rotated=rotated, vision=vision, subject_mk=subject_mk,
+        debug={"attempts": [{k: a.get(k) for k in ("mode", "ok", "issues", "model", "max_error_mm", "vision", "tripo_version") if k in a}
                             for a in (attempts_log or [])][-8:], "slicer_error": (slicer_err or "")[-200:]},
     )
     try:
@@ -1473,8 +1579,9 @@ async def finalize_model(job, mesh, model_id, ai_data, *, tripo_prompt, attempts
 
 
 async def tripo_attempts(job, base_payload_fn, tripo_prompt, target_h, expect_flat, retries, model_id, req=None,
-                         exact=False):
-    """Генерира, поправа и оценува; повторува со подобрен опис ако проверката падне. Враќа (best, log)."""
+                         exact=False, vision_ctx=None):
+    """Генерира, поправа и оценува (облик + AI вид); повторува ако проверката падне.
+    Враќа (best=(mesh, assess, prompt, vision), log, грешка)."""
     attempts_log = []
     best = None
     prompt = tripo_prompt
@@ -1507,16 +1614,31 @@ async def tripo_attempts(job, base_payload_fn, tripo_prompt, target_h, expect_fl
         mesh = fit_tripo_mesh(mesh, target_h, req, exact)
         assess = assess_mesh(mesh.vertices, mesh.faces, bool(mesh.is_watertight), expect_flat)
         issue_ids = [i["id"] for i in assess["issues"]]
-        attempts_log.append({"prompt": prompt, "ok": not assess["hard_fail"], "issues": issue_ids, "score": assess["score"]})
-        if best is None or assess["score"] > best[1]["score"]:
-            best = (mesh, assess, prompt)
-        if not assess["hard_fail"]:
+        vis = None
+        if vision_ctx and not assess["hard_fail"]:
+            set_stage(job, "repair", "AI проверка: дали личи на побараното")
+            vis = await vision_check(mesh, vision_ctx)
+        bad_vis = _vision_bad(vis)
+        if bad_vis:
+            issue_ids = issue_ids + ["subject_mismatch"]
+        attempts_log.append({"prompt": prompt, "ok": not assess["hard_fail"] and not bad_vis, "issues": issue_ids,
+                             "score": assess["score"], "vision": vis, "tripo_version": _TRIPO_VERSION_OK})
+        rank = (not bad_vis, not assess["hard_fail"], assess["score"])
+        if best is None or rank > best[4]:
+            best = (mesh, assess, prompt, vis, rank)
+        if not assess["hard_fail"] and not bad_vis:
             break
         if attempt <= retries:
-            log(model_id, "GATE FAIL", issue_ids, "-> нов обид")
-            prompt, neg = harden_prompt(prompt, issue_ids)
-            extra = {"negative_prompt": neg, "model_seed": random.randint(1, 2_000_000)}
-    return best, attempts_log, None
+            if bad_vis:
+                subj = vision_ctx.get("subject_en", "")
+                log(model_id, "VISION FAIL", repr(vis.get("seen")), "-> нов обид")
+                prompt = sanitize_prompt(f"{subj}, a clearly recognizable {subj}, {prompt}", [], expect_flat)
+                neg = ", ".join(x for x in (vis.get("seen", ""), "abstract shape, unrelated object, ornament") if x)
+            else:
+                log(model_id, "GATE FAIL", issue_ids, "-> нов обид")
+                prompt, neg = harden_prompt(prompt, issue_ids)
+            extra = {"negative_prompt": neg[:300], "model_seed": random.randint(1, 2_000_000)}
+    return (best[:4] if best else None), attempts_log, None
 
 
 async def pipeline_text(job, ai_data, history, service_mode):
@@ -1536,11 +1658,18 @@ async def pipeline_text(job, ai_data, history, service_mode):
     tripo_prompt = sanitize_prompt(ai_data.get("tripo_prompt") or ai_data.get("prompt") or "", [], expect_flat)
     if len(tripo_prompt) < 5:
         tripo_prompt = ("3D printable solid model, clean geometry, white clay: " + user_text)[:300]
+    subject_en = str(ai_data.get("subject_en") or "").strip()[:80]
+    if subject_en:
+        sc = und.subject_score("", subject_en, tripo_prompt)
+        if sc is not None and sc < 1.0:       # предметот мора да е во описот за Tripo
+            tripo_prompt = sanitize_prompt(f"{subject_en}, {tripo_prompt}", [], expect_flat)
+    vision_ctx = {"subject_en": subject_en, "subject_mk": str(ai_data.get("subject_mk") or "")[:80],
+                  "user_text": " ".join(m["content"] for m in history if m["role"] == "user")[-400:]}
 
     is_pure_cad = any(k in full_user for k in PURE_CAD_KEYWORDS) and len(full_user) < 90
     want_cad = ai_data.get("mode") == "cad" or is_pure_cad or not TRIPO_API_KEY
 
-    mesh, assess, is_fallback, attempts_log, note, mode = None, None, False, [], "", "tripo"
+    mesh, assess, is_fallback, attempts_log, note, mode, vis = None, None, False, [], "", "tripo", None
     if want_cad:
         mesh, _rep, _code, attempts_log, err = await cad_build(job, ai_data, history, req, model_id)
         if mesh is not None:
@@ -1552,10 +1681,14 @@ async def pipeline_text(job, ai_data, history, service_mode):
     if mesh is None and TRIPO_API_KEY:
         best, t_log, err = await tripo_attempts(
             job, lambda p: {"type": "text_to_model", "prompt": p}, tripo_prompt, target_h, expect_flat, MAX_RETRIES,
-            model_id, req, exact=want_cad)
+            model_id, req, exact=want_cad, vision_ctx=vision_ctx)
         attempts_log += t_log
         if best:
-            mesh, assess, tripo_prompt = best
+            mesh, assess, tripo_prompt, vis = best
+            if _vision_bad(vis):
+                subj = vision_ctx.get("subject_mk") or vision_ctx.get("subject_en")
+                note = (note + f" ⚠ AI проверката не е сигурна дека ова личи на „{subj}“. Ако не личи, кликни "
+                        "„Нова варијанта“ или опиши го предметот подетално.").strip()
             if assess["hard_fail"]:
                 note = (note + " ⚠ Проверката на обликот не помина целосно, прегледај го моделот пред да нарачаш.").strip()
     if mesh is None:
@@ -1567,7 +1700,8 @@ async def pipeline_text(job, ai_data, history, service_mode):
         note = (str(ai_data["note"])[:200] + " " + note).strip()
     return await finalize_model(job, mesh, model_id, ai_data, tripo_prompt=tripo_prompt, attempts_log=attempts_log,
                                 user_text=user_text, is_fallback=is_fallback, expect_flat=expect_flat or mode == "cad",
-                                assess=assess, note=note, req=req, mode=mode)
+                                assess=assess, note=note, req=req, mode=mode, vision=vis,
+                                subject_mk=vision_ctx.get("subject_mk", ""))
 
 
 async def pipeline_image(job, img_bytes, ftype, ctype, material, height):
@@ -1583,7 +1717,7 @@ async def pipeline_image(job, img_bytes, ftype, ctype, material, height):
     best, attempts_log, err = await tripo_attempts(job, lambda p: payload, "image", height, False, 0, model_id)
     if not best:
         raise (err or RuntimeError("Генерирањето од слика не успеа."))
-    mesh, assess, _ = best
+    mesh, assess, _, _vis = best
     ai_data = {"recommended_material": material, "material_reason": "Избрана од корисникот."}
     note = "⚠ Проверката на обликот не помина целосно, прегледај го моделот." if assess["hard_fail"] else ""
     return await finalize_model(job, mesh, model_id, ai_data, tripo_prompt="(од слика)", attempts_log=attempts_log,
@@ -1673,6 +1807,8 @@ def health_payload():
         "slicer_found": bool(shutil.which(SLICER_BIN) or os.path.exists(SLICER_BIN)),
         "xvfb_found": bool(shutil.which("xvfb-run")), "pymeshfix": pymeshfix is not None,
         "slicer_version": SLICER_VERSION, "support_style": _SLICER_PROFILE_OK,
+        "tripo_version": _TRIPO_VERSION_OK, "vision_model": _VISION_OK, "vision_check": VISION_CHECK,
+        "data_persistent": bool(os.environ.get("DATA_DIR")) and os.path.ismount(DATA_DIR),
         "google_enabled": bool(GOOGLE_CLIENT_ID), "mail_configured": auth.mail_configured(),
         "jobs_active": sum(1 for j in JOBS.values() if j["status"] == "processing"),
         "learning_records": len(_RECORDS),
@@ -1999,6 +2135,40 @@ async def api_orders_mine(request: Request):
     return {"status": "ok", "items": await asyncio.to_thread(auth.list_orders, user["id"])}
 
 
+CONFIRM_PREFIX = "Да проверам дека добро разбрав:"
+
+
+async def ask_groq_json(groq_history: list):
+    """Groq -> JSON. Враќа (ai_data, raw, грешка_за_корисникот_или_None)."""
+    try:
+        raw = await call_groq(groq_history)
+    except Exception:
+        log("GROQ", traceback.format_exc()[-400:])
+        return {}, "", {"status": "needs_info", "message": "AI асистентот моментално не е достапен. Пробај повторно за малку."}
+    try:
+        return extract_json_object(raw), raw, None
+    except Exception:
+        log("GROQ", "невалиден JSON:", raw[:300])
+        return {}, raw, {"status": "needs_info", "message": "Не го разбрав барањето. Опиши го предметот и големината малку поинаку."}
+
+
+def understood_text(ai_data: dict) -> str:
+    """Кратко: што разбрал AI (се прикажува веднаш во чатот)."""
+    subj = str(ai_data.get("subject_mk") or "").strip()
+    req = cad.clean_dims(ai_data.get("dims_mm"), MAX_XY_MM, MAX_H_MM)
+    if req[0] and req[1] and req[2]:
+        size = f"{req[0]:g} × {req[1]:g} × {req[2]:g} mm"
+    elif req[2] or ai_data.get("target_height_mm"):
+        try:
+            size = f"висина {float(req[2] or ai_data.get('target_height_mm')):g} mm"
+        except (TypeError, ValueError):
+            size = ""
+    else:
+        size = ", ".join(f"{a} {v:g} mm" for a, v in zip(("ширина", "длабочина", "висина"), req) if v)
+    how = "прецизен CAD (точни мерки)" if ai_data.get("mode") == "cad" else "AI облик"
+    return " · ".join(x for x in (subj[:80], size, how) if x)
+
+
 @app.post("/api/generate")
 async def generate_3d(req: ChatRequest, request: Request):
     ip = client_ip(request)
@@ -2009,18 +2179,37 @@ async def generate_3d(req: ChatRequest, request: Request):
     history = clean_history(req.history)
     if not history or history[-1]["role"] != "user":
         return {"status": "needs_info", "message": "Напиши што сакаш да се направи."}
-    try:
-        raw = await call_groq(history)
-    except Exception as e:
-        log("GROQ", traceback.format_exc()[-400:])
-        return {"status": "needs_info", "message": "AI асистентот моментално не е достапен. Пробај повторно за малку."}
-    try:
-        ai_data = extract_json_object(raw)
-    except Exception:
-        log("GROQ", "невалиден JSON:", raw[:300])
-        return {"status": "needs_info", "message": "Не го разбрав барањето. Опиши го предметот и големината малку поинаку."}
+    groq_history = [{"role": m["role"], "content": und.with_cyr_hint(m["content"]) if m["role"] == "user" else m["content"]}
+                    for m in history]
+    ai_data, raw, err = await ask_groq_json(groq_history)
+    if err:
+        return err
     if ai_data.get("status") == "needs_info":
         return {"status": "needs_info", "message": str(ai_data.get("message") or "Дај ми повеќе детали.")}
+
+    # ПРОВЕРКА: дали предметот што го разбрал AI е од зборовите на корисникот (пр. „zhelka na karpa“ != carpet hook)
+    user_all = " ".join(m["content"] for m in history if m["role"] == "user")
+    confirmed = any(m["role"] == "assistant" and m["content"].startswith(CONFIRM_PREFIX) for m in history)
+    score = und.subject_score(ai_data.get("subject_mk", ""), ai_data.get("subject_en", ""), user_all)
+    if not confirmed and score is not None and score < und.SUBJECT_OK:
+        log("UNDERSTAND", "несовпаѓање", repr(ai_data.get("subject_mk")), repr(ai_data.get("subject_en")), round(score, 2),
+            "| корисник:", user_all[:160])
+        fix = (f"ПРОВЕРКА НА СЕРВЕРОТ: корисникот напиша: «{user_all[:600]}»"
+               + (f" (на кирилица: «{und.latin_to_cyr(user_all[:600])}»)" if und.looks_latin_mk(user_all) else "")
+               + f". Твојот предмет „{ai_data.get('subject_mk', '')}“ / \"{ai_data.get('subject_en', '')}\" НЕ е од неговите зборови. "
+               "Прочитај повторно (зборовите се македонски) и врати го истиот JSON со точниот предмет. "
+               "subject_mk мора да ги користи зборовите на корисникот.")
+        ai2, raw2, err2 = await ask_groq_json(groq_history + [{"role": "assistant", "content": raw[:2000]},
+                                                               {"role": "user", "content": fix}])
+        if not err2 and ai2.get("status") == "needs_info":
+            return {"status": "needs_info", "message": str(ai2.get("message") or "Дај ми повеќе детали.")}
+        score2 = und.subject_score(ai2.get("subject_mk", ""), ai2.get("subject_en", ""), user_all) if not err2 else None
+        if not err2 and (score2 is None or score2 >= und.SUBJECT_OK):
+            ai_data = ai2
+        else:
+            guess = (ai2 if not err2 else ai_data).get("subject_mk") or ai_data.get("subject_mk") or "овој предмет"
+            return {"status": "needs_info",
+                    "message": f"{CONFIRM_PREFIX} дали сакаш „{guess}“? Ако не, напиши го предметот со други зборови (може и на кирилица)."}
 
     if active_jobs_for(ip) >= 3:
         return {"status": "needs_info", "message": "Веќе имаш неколку генерирања во тек. Почекај да завршат."}
@@ -2030,7 +2219,8 @@ async def generate_3d(req: ChatRequest, request: Request):
     title = next((m["content"] for m in history if m["role"] == "user"), "")
     job = new_job(ip, "text", user["id"] if user else None, key, title)
     asyncio.create_task(run_job(job, pipeline_text(job, ai_data, history, norm_service(req.service_mode))))
-    return {"status": "processing", "job_id": job["id"], "stages": [{"key": k, "label": l} for k, l in STAGES], "quota": quota_public(key, user)}
+    return {"status": "processing", "job_id": job["id"], "stages": [{"key": k, "label": l} for k, l in STAGES],
+            "quota": quota_public(key, user), "understood": understood_text(ai_data)}
 
 
 @app.post("/api/generate-image")
